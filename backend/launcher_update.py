@@ -52,7 +52,7 @@ OWNER = "cloudyhair6"
 REPO = "FastMCL"
 USER_AGENT = "Python-Latest-Version-Detector"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
-DEFAULT_LAUNCHER_VERSION = "v3.2"
+DEFAULT_LAUNCHER_VERSION = "v3.3"
 DEFAULT_IS_PRERELEASE = False
 
 

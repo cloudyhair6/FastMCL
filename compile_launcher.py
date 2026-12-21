@@ -13,6 +13,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from backend.compiler_common import (  # noqa: E402
     BuildMetadata,
+    build_with_pruned_spec,
     create_macos_zip,
     default_metadata_for,
     ensure_build_dependencies,
@@ -21,7 +22,6 @@ from backend.compiler_common import (  # noqa: E402
     prepare_icon,
     prepare_pyinstaller_work_dir,
     run_compiler_entrypoint,
-    run_subprocess_streaming,
     sign_artifact_if_requested,
     sync_version_in_sources,
 )
@@ -83,8 +83,6 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         "charset_normalizer",
         "idna",
         "certifi",
-        "nbt",
-        "nbtlib",
         "minecraft_launcher_lib",
         "msal",
         "packaging",
@@ -100,19 +98,11 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         hidden_imports.append(f"backend.ui.{mod}")
 
     use_onedir = meta.onedir or (sys.platform == "darwin")
-    cmd = [
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--noconfirm",
+    spec_args = [
         "--name",
         "FastMCL",
         "--onedir" if use_onedir else "--onefile",
         "--console" if meta.console else "--windowed",
-        "--distpath",
-        str(out_dir),
-        "--workpath",
-        str(pyi_work_dir),
         "--specpath",
         str(spec_dir),
         "--paths",
@@ -120,18 +110,16 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         "--paths",
         str(backend_dir),
     ]
-    if meta.clean:
-        cmd.append("--clean")
 
     icon_path = prepare_icon(spec_dir, target_kind="launcher")
     if icon_path:
-        cmd.extend(["--icon", icon_path])
+        spec_args.extend(["--icon", icon_path])
 
     if sys.platform == "win32":
         ver_file = generate_windows_version_file(meta, spec_dir, "FastMCL.exe")
-        cmd.extend(["--version-file", str(ver_file)])
+        spec_args.extend(["--version-file", str(ver_file)])
     elif sys.platform == "darwin":
-        cmd.extend(["--osx-bundle-identifier", "com.cloudyhair6.fastmcl"])
+        spec_args.extend(["--osx-bundle-identifier", "com.cloudyhair6.fastmcl"])
 
     sep = os.pathsep
     data_entries = [
@@ -141,17 +129,17 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
     ]
     for src, dest in data_entries:
         if src.exists():
-            cmd.extend(["--add-data", f"{src}{sep}{dest}"])
+            spec_args.extend(["--add-data", f"{src}{sep}{dest}"])
 
     for pkg in ("certifi", "minecraft_launcher_lib"):
-        cmd.extend(["--collect-data", pkg])
-    for pkg in ("msal", "nbt", "nbtlib", "charset_normalizer"):
-        cmd.extend(["--collect-all", pkg])
+        spec_args.extend(["--collect-data", pkg])
+    for pkg in ("msal", "charset_normalizer"):
+        spec_args.extend(["--collect-all", pkg])
     if sys.platform == "win32":
-        cmd.extend(["--collect-all", "pymsalruntime"])
+        spec_args.extend(["--collect-all", "pymsalruntime"])
 
     for hi in hidden_imports:
-        cmd.extend(["--hidden-import", hi])
+        spec_args.extend(["--hidden-import", hi])
 
     for excl in (
         "compiler_common",
@@ -163,13 +151,65 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         "PyInstaller",
         "PyAudio",
         "capstone",
+        "numpy",
+        "scipy",
+        "PIL",
+        "Pillow",
+        "nbt",
+        "nbtlib",
+        "pydoc",
+        "pydoc_data",
+        "unittest",
+        "doctest",
+        "_pyrepl",
+        "test",
+        "setuptools",
+        "pkg_resources",
+        "_distutils_hack",
+        "PyQt6.QtPdf",
+        "PyQt6.QtPdfWidgets",
+        "PyQt6.QtMultimedia",
+        "PyQt6.QtMultimediaWidgets",
+        "PyQt6.QtQuick3D",
+        "PyQt6.QtShaderTools",
+        "PyQt6.QtSpatialAudio",
+        "PyQt6.QtRemoteObjects",
+        "PyQt6.QtBluetooth",
+        "PyQt6.QtNfc",
+        "PyQt6.QtSensors",
+        "PyQt6.QtSerialPort",
+        "PyQt6.QtSql",
+        "PyQt6.QtTest",
+        "PyQt6.QtDesigner",
+        "PyQt6.QtHelp",
+        "PyQt6.QtCharts",
+        "PyQt6.QtDataVisualization",
+        "PyQt6.Qt3DCore",
+        "PyQt6.Qt3DRender",
+        "PyQt6.Qt3DInput",
+        "PyQt6.Qt3DLogic",
+        "PyQt6.Qt3DExtras",
+        "PyQt6.Qt3DAnimation",
+        "PyQt6.QtStateMachine",
+        "PyQt6.QtTextToSpeech",
+        "PyQt6.QtWebSockets",
+        "PyQt6.QtXml",
     ):
-        cmd.extend(["--exclude-module", excl])
+        spec_args.extend(["--exclude-module", excl])
 
-    cmd.append(str(ROOT_DIR / "launcher.py"))
+    spec_args.append(str(ROOT_DIR / "launcher.py"))
 
     log(f"[*] Building FastMCL ({meta.version}, {'Pre-release' if meta.is_prerelease else 'Stable'})...")
-    run_subprocess_streaming(cmd, ROOT_DIR, log_cb=log_cb)
+    build_with_pruned_spec(
+        "launcher",
+        spec_args,
+        out_dir=out_dir,
+        pyi_work_dir=pyi_work_dir,
+        spec_dir=spec_dir,
+        exe_name="FastMCL",
+        clean=meta.clean,
+        log_cb=log_cb,
+    )
 
     if sys.platform == "darwin":
         artifact = out_dir / "FastMCL.app"

@@ -36,7 +36,7 @@ USER_AGENT = "Python-Latest-Version-Detector"
 CONFIG_FILE = "updater_config.json"
 LEGACY_UPDATER_CONFIG_FILE = "launcher_config.json"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
-DEFAULT_LAUNCHER_VERSION = "v3.2"
+DEFAULT_LAUNCHER_VERSION = "v3.3"
 DEFAULT_IS_PRERELEASE = False
 
 

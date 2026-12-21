@@ -6,7 +6,6 @@ from the Minecraft launcher manifest
 """
 
 import json
-import requests
 import argparse
 import subprocess
 import sys
@@ -49,6 +48,7 @@ def get_minecraft_version_manifest() -> Optional[Dict]:
     except Exception:
         pass
     try:
+        import requests
         response = requests.get(
             'https://launchermeta.mojang.com/mc/game/version_manifest.json',
             timeout=10
@@ -86,6 +86,7 @@ def get_version_info(version_id: str) -> Optional[Dict]:
             return None
         
         # Get version details
+        import requests
         response = requests.get(version_url, timeout=10)
         response.raise_for_status()
         return response.json()
@@ -349,6 +350,7 @@ def download_java_runtime(major_version: int, component: str, output_dir: Option
         
         tmp_archive = output_dir / f"{component}.archive"
         try:
+            import requests
             r = requests.get(download_url, stream=True, timeout=60, allow_redirects=True)
             if r.status_code == 404 and platform.system().lower() == 'darwin':
                 # If aarch64 was requested and not found, try x64 as fallback for macOS Rosetta 2

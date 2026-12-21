@@ -808,7 +808,14 @@ def _open_qt_oauth_popup(auth_url: str, redirect_prefix: str = LIVE_DESKTOP_REDI
     loop = None if owns_app else QEventLoop()
 
     if not _QT_PROFILE_KEEPALIVE:
-        _QT_PROFILE_KEEPALIVE.append(QWebEngineProfile(app))
+        prof = QWebEngineProfile(app)
+        try:
+            prof.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+            prof.setHttpCacheMaximumSize(8 * 1024 * 1024)
+            prof.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
+        except Exception:
+            pass
+        _QT_PROFILE_KEEPALIVE.append(prof)
     profile = _QT_PROFILE_KEEPALIVE[0]
     try:
         profile.cookieStore().deleteAllCookies()

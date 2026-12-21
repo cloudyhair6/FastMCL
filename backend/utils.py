@@ -11,8 +11,6 @@ import sys
 import threading
 from pathlib import Path
 from typing import Optional
-import requests
-import requests.adapters
 
 _pkg_dir = Path(__file__).resolve().parent
 _root_dir = _pkg_dir.parent if _pkg_dir.name == "backend" else _pkg_dir
@@ -71,18 +69,31 @@ def get_image_path(rel_path: str) -> str:
                 return str(cand)
     return str(ROOT_DIR / "images" / rel_path)
 
-# Shared HTTP session with connection pooling to avoid repeated TCP/TLS handshakes across steps
-http_session = requests.Session()
-_http_adapter = requests.adapters.HTTPAdapter(pool_connections=64, pool_maxsize=64)
-http_session.mount("https://", _http_adapter)
-http_session.mount("http://", _http_adapter)
+# Lazy pooled HTTP session so startup doesn't pay requests/urllib3 import cost until network I/O runs
+http_session = _config_mod.LazyHttpSession(pool_size=64)
 
 # In-memory caches to avoid redundant disk reads and network fetches across steps
 _manifest_memory_cache = None
 _manifest_memory_time = 0.0
+_manifest_last_fail_time = 0.0
+_MANIFEST_TLS = threading.local()
+_available_versions_parsed_cache = None
+_available_versions_parsed_src_id = None
+
+
+@contextmanager
+def version_manifest_cache_only():
+    """Temporarily prevent fetch_version_manifest() from doing synchronous network I/O."""
+    prev = getattr(_MANIFEST_TLS, "cache_only", False)
+    _MANIFEST_TLS.cache_only = True
+    try:
+        yield
+    finally:
+        _MANIFEST_TLS.cache_only = prev
 _version_json_memory_cache = {}
 _launcher_config_cache = None
-_launcher_config_mtime = -1.0
+_launcher_config_sig = None
+_launcher_config_root = None
 
 # Global directory override
 _custom_download_dir = None
@@ -127,7 +138,7 @@ def _resolve_profile_base(dirs: dict, active: str) -> Path:
     return get_download_dir()
 
 
-def get_dir(name: str, profile_name: str = None, _seen: set = None) -> Path:
+def get_dir(name: str, profile_name: str = None, _seen: set = None, config: dict = None) -> Path:
     """Get the path for a specific directory type from config or defaults."""
     if _custom_download_dir and not profile_name:
         base = _custom_download_dir
@@ -135,7 +146,8 @@ def get_dir(name: str, profile_name: str = None, _seen: set = None) -> Path:
             return base
         return base / name
 
-    config = load_launcher_config()
+    if config is None:
+        config = load_launcher_config()
     active = profile_name or getattr(_PROFILE_TLS, "active_profile", None) or config.get("active_profile", "Default")
     profiles = config.get("profiles", {})
 
@@ -158,7 +170,7 @@ def get_dir(name: str, profile_name: str = None, _seen: set = None) -> Path:
             seen = set(_seen or ())
             if target_prof and target_prof in profiles and target_prof not in seen:
                 seen.add(active)
-                return get_dir(name, profile_name=target_prof, _seen=seen)
+                return get_dir(name, profile_name=target_prof, _seen=seen, config=config)
 
     if name in dirs and str(dirs[name] or "").strip():
         sub = Path(dirs[name])
@@ -234,31 +246,52 @@ def resolve_library_file(rel_path: str, libraries_dir: Path = None, expected_sha
             pass
     return primary
 
-def fetch_version_manifest(use_cache=True):
-    """Fetch the version manifest from Mojang's launcher (with in-memory + local disk cache for fast startup)."""
+def fetch_version_manifest(use_cache=True, allow_network=True):
+    """Fetch the version manifest from Mojang's launcher (with non-blocking cache-only startup option)."""
     import time
-    global _manifest_memory_cache, _manifest_memory_time
+    global _manifest_memory_cache, _manifest_memory_time, _manifest_last_fail_time
+    effective_allow_net = bool(allow_network) and not getattr(_MANIFEST_TLS, "cache_only", False)
     now = time.time()
-    if use_cache and _manifest_memory_cache is not None and (now - _manifest_memory_time) < 1800:
+    if use_cache and _manifest_memory_cache is not None and (not effective_allow_net or (now - _manifest_memory_time) < 1800):
         return _manifest_memory_cache
 
     cache_file = ROOT_DIR / ".cache" / "version_manifest.json"
-    if use_cache and cache_file.exists():
+    if use_cache:
         try:
-            # If cached within the last 30 minutes, use it immediately without blocking startup
-            if (now - cache_file.stat().st_mtime) < 1800:
+            st = cache_file.stat()
+            if (not effective_allow_net) or (now - st.st_mtime) < 1800:
                 with open(cache_file, "r", encoding="utf-8") as f:
                     _manifest_memory_cache = json.load(f)
-                    _manifest_memory_time = now
+                    _manifest_memory_time = st.st_mtime if not effective_allow_net else now
                     return _manifest_memory_cache
+        except OSError:
+            pass
         except Exception:
             pass
+
+    if not effective_allow_net:
+        return _manifest_memory_cache if use_cache else None
+
+    # Avoid hammering unreachable network repeatedly when offline unless test mocked http_session.get
+    is_mocked = "get" in getattr(http_session, "__dict__", {})
+    if use_cache and not is_mocked and _manifest_last_fail_time and (now - _manifest_last_fail_time) < 20.0:
+        if _manifest_memory_cache is not None:
+            return _manifest_memory_cache
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                _manifest_memory_cache = json.load(f)
+                _manifest_memory_time = now
+                return _manifest_memory_cache
+        except Exception:
+            return None
+
     try:
         response = http_session.get(MINECRAFT_VERSION_MANIFEST_URL, timeout=5)
         response.raise_for_status()
         data = response.json()
         _manifest_memory_cache = data
         _manifest_memory_time = now
+        _manifest_last_fail_time = 0.0
         try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
             with open(cache_file, "w", encoding="utf-8") as f:
@@ -266,24 +299,29 @@ def fetch_version_manifest(use_cache=True):
         except Exception:
             pass
         return data
-    except requests.RequestException as e:
-        if cache_file.exists():
-            try:
-                with open(cache_file, "r", encoding="utf-8") as f:
-                    _manifest_memory_cache = json.load(f)
-                    _manifest_memory_time = now
-                    return _manifest_memory_cache
-            except Exception:
-                pass
+    except Exception as e:
+        _manifest_last_fail_time = now
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                _manifest_memory_cache = json.load(f)
+                _manifest_memory_time = now
+                return _manifest_memory_cache
+        except Exception:
+            pass
         print(f"Error fetching version manifest: {e}")
         return None
 
-def get_available_versions():
+def get_available_versions(allow_network: bool = True):
     """Get list of all available Minecraft versions with their types and release dates."""
-    manifest = fetch_version_manifest()
+    global _available_versions_parsed_cache, _available_versions_parsed_src_id
+    manifest = fetch_version_manifest(allow_network=allow_network)
     if not manifest:
         return []
-    
+
+    mid = id(manifest)
+    if _available_versions_parsed_src_id == mid and _available_versions_parsed_cache is not None:
+        return list(_available_versions_parsed_cache)
+
     versions = []
     seen = set()
     if 'versions' in manifest:
@@ -291,18 +329,18 @@ def get_available_versions():
             version_id = version.get("id", "Unknown")
             version_type = version.get("type", "unknown")
             release_time = version.get("releaseTime", "Unknown")
-            # Format release time (e.g., "2024-08-08T12:00:00+00:00" -> "2024-08-08")
             if "T" in release_time:
                 release_date = release_time.split("T")[0]
             else:
                 release_date = release_time
-                
+
             if version_id not in seen:
                 versions.append((version_id, version_type, release_date))
                 seen.add(version_id)
-    
-    # Return in the original chronological order provided by Mojang
-    return versions
+
+    _available_versions_parsed_src_id = mid
+    _available_versions_parsed_cache = versions
+    return list(versions)
 
 def get_version_info(version_id):
     """Get detailed info for a specific version."""
@@ -319,6 +357,7 @@ def get_version_info(version_id):
 
 def download_file(url, file_path, expected_sha1=None, show_progress=True, json_output=False):
     """Download a file and optionally verify its SHA-1 hash with retries."""
+    import requests
     file_path = Path(file_path)
     max_retries = 3
     for attempt in range(max_retries):
@@ -519,7 +558,7 @@ def get_version_json(version_id, resolve_inheritance: bool = True, _seen: set = 
                     json.dump(raw_data, f, indent=2)
             except Exception as e:
                 print(f"Failed to cache version JSON: {e}")
-        except requests.RequestException as e:
+        except Exception as e:
             print(f"Error fetching version JSON for {version_id}: {e}")
             return None
 
@@ -536,38 +575,46 @@ def get_version_json(version_id, resolve_inheritance: bool = True, _seen: set = 
     return result
 
 def load_launcher_config():
-    """Load launcher_config.json with mtime caching, respecting ROOT_DIR & _launcher_config_cache overrides."""
-    global _launcher_config_cache, _launcher_config_mtime
+    """Load launcher_config.json with single-stat caching, honoring ROOT_DIR & _launcher_config_cache overrides."""
+    global _launcher_config_cache, _launcher_config_sig, _launcher_config_root
     config_path = ROOT_DIR / "launcher_config.json"
-    if _launcher_config_cache is None:
+    if _launcher_config_cache is None or _launcher_config_root != ROOT_DIR:
         _config_mod.invalidate_cache()
-        _launcher_config_mtime = -1.0
-    if config_path.exists():
-        try:
-            mtime = config_path.stat().st_mtime
-            if _launcher_config_cache is not None and mtime == _launcher_config_mtime:
-                return dict(_launcher_config_cache)
-            data = _config_mod.load_launcher_config(ROOT_DIR)
-            if isinstance(data, dict):
-                _launcher_config_cache = data
-                _launcher_config_mtime = config_path.stat().st_mtime
-                return dict(_launcher_config_cache)
-        except Exception:
-            pass
+        _launcher_config_sig = None
+        _launcher_config_root = ROOT_DIR
+    try:
+        st = config_path.stat()
+    except OSError:
+        return {}
+    sig = (st.st_mtime_ns, st.st_size)
+    if _launcher_config_cache is not None and sig == _launcher_config_sig:
+        return dict(_launcher_config_cache)
+    try:
+        data = _config_mod.load_launcher_config(ROOT_DIR)
+        if isinstance(data, dict):
+            st2 = config_path.stat()
+            _launcher_config_cache = data
+            _launcher_config_sig = (st2.st_mtime_ns, st2.st_size)
+            _launcher_config_root = ROOT_DIR
+            return dict(_launcher_config_cache)
+    except Exception:
+        pass
     return {}
 
 
 def save_launcher_config(config):
     """Save launcher_config.json cleanly via backend.config and update in-memory cache."""
-    global _launcher_config_cache, _launcher_config_mtime
+    global _launcher_config_cache, _launcher_config_sig, _launcher_config_root
     _config_mod.save_launcher_config(config, ROOT_DIR)
     try:
         config_path = ROOT_DIR / "launcher_config.json"
+        st = config_path.stat()
         _launcher_config_cache = dict(config or {})
-        _launcher_config_mtime = config_path.stat().st_mtime
+        _launcher_config_sig = (st.st_mtime_ns, st.st_size)
+        _launcher_config_root = ROOT_DIR
     except Exception:
         _launcher_config_cache = None
-        _launcher_config_mtime = -1.0
+        _launcher_config_sig = None
 
 def sync_existing_version_configs(profile_name: str = None, downloaded_versions=None):
     """

@@ -32,17 +32,12 @@ from utils import (
     set_download_dir,
     get_download_dir
 )
-import requests
-import requests.adapters
+from config import LazyHttpSession
 
-import os
 MAX_WORKERS = min(32, max(16, (os.cpu_count() or 4) * 4))  # Dynamically scale parallel downloads based on CPU cores
 
-# Shared session for connection pooling (sized well above MAX_WORKERS to avoid pool-full warnings)
-session = requests.Session()
-adapter = requests.adapters.HTTPAdapter(pool_connections=max(64, MAX_WORKERS * 2), pool_maxsize=max(64, MAX_WORKERS * 2))
-session.mount('https://', adapter)
-session.mount('http://', adapter)
+# Lazy pooled session (sized well above MAX_WORKERS to avoid pool-full warnings)
+session = LazyHttpSession(pool_size=max(64, MAX_WORKERS * 2))
 
 # Global settings
 dev_mode = False

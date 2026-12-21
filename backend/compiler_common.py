@@ -460,23 +460,13 @@ def prepare_pyinstaller_work_dir(target_name: str, clean: bool = True) -> tuple[
 
 
 def _write_nearest_ico_from_png(png_src: Path, ico_dest: Path) -> Path | None:
-    """Convert a crisp pixel-art PNG into a multi-size .ico using strict NEAREST resampling (zero smoothing)."""
+    """Convert a crisp pixel-art PNG into a multi-size .ico without requiring Pillow."""
     try:
-        from PIL import Image
+        from backend.config import write_crisp_ico_from_path
 
-        src = Image.open(png_src).convert("RGBA")
-        w0, h0 = src.size
-        frames = []
-        for sz in (256, 128, 64, 48, 32, 24, 16):
-            mode = Image.Resampling.NEAREST if (sz >= min(w0, h0) or max(w0, h0) <= 64) else Image.Resampling.BICUBIC
-            frames.append(src.resize((sz, sz), mode))
-        ico_dest.parent.mkdir(parents=True, exist_ok=True)
-        frames[0].save(str(ico_dest), format="ICO", append_images=frames[1:])
-        if ico_dest.exists() and ico_dest.stat().st_size > 0:
-            return ico_dest
+        return write_crisp_ico_from_path(png_src, ico_dest)
     except Exception:
-        pass
-    return None
+        return None
 
 
 def prepare_icon(work_dir: Path, target_kind: str = "launcher") -> str | None:
@@ -496,23 +486,15 @@ def prepare_icon(work_dir: Path, target_kind: str = "launcher") -> str | None:
 
     work_dir.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":
+        from backend.config import write_crisp_icns_from_path
+
         icns_dest = work_dir / f"{out_stem}.icns"
         for png_src, ico_src in pairs:
             for src in (png_src, ico_src):
                 if not src.exists():
                     continue
-                try:
-                    from PIL import Image
-
-                    im = Image.open(src).convert("RGBA")
-                    w0, h0 = im.size
-                    if max(w0, h0) <= 64:
-                        im = im.resize((256, 256), Image.Resampling.NEAREST)
-                    im.save(icns_dest, format="ICNS")
-                    if icns_dest.exists():
-                        return str(icns_dest)
-                except Exception:
-                    pass
+                if write_crisp_icns_from_path(src, icns_dest) is not None:
+                    return str(icns_dest)
     else:
         for png_src, ico_src in pairs:
             if png_src.exists():
@@ -735,6 +717,124 @@ def run_subprocess_streaming(cmd: list[str], cwd: Path, log_cb=None):
     rc = proc.wait()
     if rc != 0:
         raise subprocess.CalledProcessError(rc, cmd)
+
+
+_SPEC_FILTER_HELPER = '''
+def _fastmcl_keep_toc_entry(entry, target_kind):
+    import os
+    dest = str(entry[0] if entry else "").replace("\\\\", "/").lower()
+    if not dest:
+        return True
+    base = dest.rsplit("/", 1)[-1]
+    stem = base[3:] if base.startswith("lib") else base
+
+    # Drop debug symbols/paks & DevTools resources (~28 MB saved on Launcher)
+    if dest.endswith((".debug.pak", ".debug.bin")) or base == "qtwebengine_devtools_resources.pak":
+        return False
+
+    # Keep only English Qt translations & WebEngine locale (~13 MB saved)
+    if "/qtwebengine_locales/" in dest:
+        return base == "en-us.pak"
+    if "/translations/" in dest and base.endswith(".qm"):
+        return base.endswith(("_en.qm", "_en_us.qm", "_en_gb.qm"))
+
+    # Drop unused Qt plugin categories
+    for unused_dir in (
+        "/plugins/sqldrivers/",
+        "/plugins/assetimporters/",
+        "/plugins/sceneparsers/",
+        "/plugins/multimedia/",
+        "/plugins/qmlls/",
+        "/plugins/qmllint/",
+        "/plugins/renderers/",
+        "/plugins/generic/",
+        "/plugins/position/",
+    ):
+        if unused_dir in dest:
+            return False
+
+    if os.name == "nt" and "/plugins/platforms/" in dest and base in ("qminimal.dll", "qoffscreen.dll"):
+        return False
+
+    if "/plugins/imageformats/" in dest:
+        keep_imgs = ("qico.", "qsvg.", "qgif.", "qjpeg.") if target_kind == "launcher" else ("qico.", "qsvg.")
+        if not stem.startswith(keep_imgs):
+            return False
+
+    if base == "opengl32sw.dll":
+        return False
+
+    if target_kind == "installer":
+        if ("/qt6/bin/qt6" in dest or base.startswith("qt6")) and not base.startswith(("qt6core", "qt6gui", "qt6widgets", "qt6svg")):
+            return False
+        if "/qml/" in dest:
+            return False
+    else:
+        unused_qt_prefixes = (
+            "qt6pdf", "qt6quick3d", "qt6shadertools", "qt6multimedia", "qt6spatialaudio",
+            "qt6remoteobjects", "qt6quickcontrols2", "qt6quickdialogs2", "qt6quicktemplates2",
+            "qt6quickeffects", "qt6quickshapes", "qt6quickparticles", "qt6quicklayouts",
+            "qt6quicktimeline", "qt6quickvectorimage", "qt6sensors", "qt6serialport", "qt6sql",
+            "qt6test", "qt6texttospeech", "qt6websockets", "qt6statemachine", "qt6designer",
+            "qt6help", "qt6nfc", "qt6bluetooth", "qt6qmlcompiler",
+        )
+        if base.startswith(unused_qt_prefixes):
+            return False
+        if "/qml/" in dest and not any(k in dest for k in ("/qml/qtwebengine/", "/qml/qtwebchannel/")):
+            return False
+
+    return True
+'''
+
+
+def build_with_pruned_spec(
+    target_kind: str,
+    spec_args: list[str],
+    out_dir: Path,
+    pyi_work_dir: Path,
+    spec_dir: Path,
+    exe_name: str,
+    clean: bool = True,
+    log_cb=None,
+) -> Path:
+    """Generate a PyInstaller .spec, prune unused Qt debug/locale/plugin bloat, and build the binary."""
+    makespec_cmd = [sys.executable, "-m", "PyInstaller.utils.cliutils.makespec", *spec_args]
+    run_subprocess_streaming(makespec_cmd, ROOT_DIR, log_cb=log_cb)
+
+    spec_file = spec_dir / f"{exe_name}.spec"
+    if not spec_file.exists():
+        cands = sorted(spec_dir.glob("*.spec"))
+        if not cands:
+            raise FileNotFoundError(f"Expected .spec file not generated in {spec_dir}")
+        spec_file = cands[0]
+
+    spec_src = spec_file.read_text(encoding="utf-8")
+    filter_block = (
+        f"{_SPEC_FILTER_HELPER}\n"
+        f"a.binaries = [e for e in a.binaries if _fastmcl_keep_toc_entry(e, {target_kind!r})]\n"
+        f"a.datas = [e for e in a.datas if _fastmcl_keep_toc_entry(e, {target_kind!r})]\n\n"
+    )
+    marker = "pyz = PYZ("
+    if marker in spec_src:
+        spec_src = spec_src.replace(marker, filter_block + marker, 1)
+    else:
+        spec_src = filter_block + spec_src
+    spec_file.write_text(spec_src, encoding="utf-8")
+
+    build_cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        *(["--clean"] if clean else []),
+        "--distpath",
+        str(out_dir),
+        "--workpath",
+        str(pyi_work_dir),
+        str(spec_file),
+    ]
+    run_subprocess_streaming(build_cmd, ROOT_DIR, log_cb=log_cb)
+    return spec_file
 
 
 def build_arg_parser(target_kind: str, description: str) -> argparse.ArgumentParser:

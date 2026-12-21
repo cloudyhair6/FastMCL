@@ -64,8 +64,13 @@ def get_python_gui_executable() -> str:
             return str(gui_exe)
     return sys.executable
 
-# Suppress harmless Chromium hardware acceleration warnings before any internal Qt dispatch
-os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-logging")
+# Trim Chromium renderer/cache RAM usage while keeping WebGL + hardware/ANGLE clean
+os.environ.setdefault(
+    "QTWEBENGINE_CHROMIUM_FLAGS",
+    "--disable-logging --renderer-process-limit=1 --disable-gpu-shader-disk-cache "
+    "--disable-extensions --disable-background-networking --disable-sync "
+    "--js-flags=--max-old-space-size=64",
+)
 os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
 # Ensure backend directory is in sys.path
@@ -111,26 +116,29 @@ def get_image_path(rel_path: str) -> str:
                 return str(cand)
     return str(_root_dir / "images" / rel_path)
 
-# Pre-import download and launch modules in-process so they share Mojang manifest/version caches
-# and avoid repeated Python interpreter startup overhead during the launch pipeline
-import download_java
-import download_minecraft
-import extract_source_code
-import download_libraries
-import download_assets
-import command_executor
-import download_mod_loaders
+# Lazy proxies delay importing heavy backend/HTTP modules until needed while staying patch.object-safe
+from config import LazyModule
+
+download_java = LazyModule("download_java")
+download_minecraft = LazyModule("download_minecraft")
+extract_source_code = LazyModule("extract_source_code")
+download_libraries = LazyModule("download_libraries")
+download_assets = LazyModule("download_assets")
+command_executor = LazyModule("command_executor")
+download_mod_loaders = LazyModule("download_mod_loaders")
 
 from PyQt6 import QtCore
 from PyQt6.QtCore import Qt, QUrl, QUrlQuery, QProcess, QTimer, QRect, QEvent, QTime, QObject
+try:
+    QtCore.QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+except Exception:
+    pass
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QGridLayout, 
                              QLabel, QProgressBar, QTextEdit, QHBoxLayout, QPushButton, QMessageBox, 
                              QStackedWidget, QComboBox, QDialog, QCheckBox, QStyledItemDelegate, QStyle, QFileDialog, QGroupBox, QRadioButton,
                              QListWidget, QListWidgetItem, QAbstractItemView, QSizePolicy, QSpinBox, QSplitter, QButtonGroup, QTabWidget, QScrollArea, QMenu, QFrame,
                              QTreeWidget, QTreeWidgetItem, QHeaderView)
 from PyQt6.QtGui import QFont, QIcon, QPalette, QColor, QImage, QPainter, QPixmap, QMouseEvent, QCursor, QTextCursor, QAction, QGuiApplication
-from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
 from utils import (
     ROOT_DIR, LINKABLE_GAME_SUBFOLDERS, profile_context, get_dir, get_available_versions, get_downloaded_versions, get_quick_play_options,
     delete_version_files, load_launcher_config, 
@@ -147,6 +155,7 @@ from utils import (
     make_latest_config_id, format_latest_config_label, format_latest_config_short_tag, get_downloaded_latest_configs, record_downloaded_latest_config,
     get_explicit_downloaded_versions, get_hidden_dependency_versions, record_downloaded_explicit_version, record_downloaded_dependency_version,
     needs_first_time_setup, mark_first_time_setup_done, discover_external_installations,
+    version_manifest_cache_only,
 )
 
 import struct
@@ -183,7 +192,6 @@ from backend.ui.theme import (
     set_taskbar_progress_state,
 )
 from backend.ui.widgets import (
-    CustomWebPage,
     GroupedInstallationsTree,
     InstanceLogWindow,
     LauncherLogWindow,
@@ -197,6 +205,7 @@ from backend.ui.widgets import (
     _populate_official_subprofiles_picker,
 )
 from backend.ui.workers import (
+    LOADER_DISPLAY_NAMES,
     _DYNAMIC_LATEST_OPTIONS,
     DownloadPipelineWorker,
     _BatchInstallWorker,
@@ -230,7 +239,6 @@ from backend.ui.dialogs import (
     WindowsLinkedAccountsDialog,
     _import_profile_entries_batch,
 )
-from backend.ui.profiles_tab import ProfilesManagerTab
 
 class LauncherGUI(QMainWindow):
     def __init__(self, startup_args=None):
@@ -256,10 +264,12 @@ class LauncherGUI(QMainWindow):
         self._pending_auth_profile = None
         self._refresh_profile_id = None
         self._has_been_shown = False
+        self._is_closing = False
         self._game_perf_paused = False
-        self._banner_collapsed = bool(load_launcher_config().get("ui_collapse_banner", False))
-        self._left_collapsed = bool(load_launcher_config().get("ui_collapse_left", False))
-        self._right_collapsed = bool(load_launcher_config().get("ui_collapse_right", False))
+        config = load_launcher_config()
+        self._banner_collapsed = bool(config.get("ui_collapse_banner", False))
+        self._left_collapsed = bool(config.get("ui_collapse_left", False))
+        self._right_collapsed = bool(config.get("ui_collapse_right", False))
         self._saved_left_w = 235
         self._saved_right_w = 245
         self._perf_poll_timer = None
@@ -267,10 +277,11 @@ class LauncherGUI(QMainWindow):
         self._next_instance_id = 1
         self._raw_log_lines = []
 
-        # Mod Loaders main-page state
-        self._loaders = download_mod_loaders.list_mod_loaders()
-        self._loader_map = {item["id"]: item for item in self._loaders}
-        self._loader_base_names = {"none": "No Mods (Vanilla)", **{item["id"]: item["name"] for item in self._loaders}}
+        # Mod Loaders metadata loaded lazily when Tab 2 / Mod Loaders browser is opened
+        self._loaders_cache = None
+        self._loader_map_cache = None
+        self._loader_base_names = {**LOADER_DISPLAY_NAMES, "none": "No Mods (Vanilla)"}
+        self._versions_browser_widgets_ready = False
         self._active_loader_id = "none"
         self._available_versions_cache = []
         self._installed_info = {"by_loader": {}, "by_id": {}}
@@ -285,13 +296,15 @@ class LauncherGUI(QMainWindow):
         self._install_worker = None
         self._batch_install_worker = None
         self._realms_thread = None
+        self._manifest_worker = None
         self._loader_workers = []
         self._syncing_mc_selection = False
         self._defer_profile_card_refresh = False
+        self._profiles_tab_widget = None
+        self._profiles_tab_placeholder = None
         self._profiles_tab_dirty = False
         self._versions_browser_dirty = False
         
-        config = load_launcher_config()
         self.show_console = config.get("show_console", False)
         self.show_access_token = config.get("show_access_token", False)
         self.remember_version = config.get("remember_version", False)
@@ -496,7 +509,183 @@ class LauncherGUI(QMainWindow):
         pq_v.addLayout(pq_btns)
         self.center_layout.addWidget(self.play_queue_group)
 
-        # Build Versions & Loader Builds panels (housed inside Profiles -> Versions sub-tab; single Install button lives below splitter!)
+        # Defer duplicate card rebuilds during construction until single apply_theme() pass
+        self._defer_profile_card_refresh = True
+        self.reload_profiles_combo()
+
+        # Bottom Step & Task Progress Bars (added to root layout below tabs!)
+        self.step_progress_bar = QProgressBar()
+        self.step_progress_bar.setTextVisible(True)
+        self.step_progress_bar.setRange(0, 100)
+        self.step_progress_bar.setValue(0)
+        self.step_progress_bar.setVisible(False)
+
+        self.task_progress_bar = QProgressBar()
+        self.task_progress_bar.setTextVisible(True)
+        self.task_progress_bar.setRange(0, 100)
+        self.task_progress_bar.setValue(0)
+        self.task_progress_bar.setFormat("Current Task: %p%")
+        self.task_progress_bar.setVisible(False)
+        
+        self.banner_widget = None
+        if self._shortcut_launch_pending:
+            self.step_progress_bar.setVisible(True)
+            self.step_progress_bar.setRange(0, 0)
+            self.step_progress_bar.setFormat("Preparing shortcut launch...")
+        elif is_logged_in:
+            self.step_progress_bar.setVisible(True)
+            self.step_progress_bar.setValue(10)
+            self.step_progress_bar.setFormat("Loading profile and textures... (%p%)")
+        QTimer.singleShot(0, self.update_profile_banner)
+
+        # Console Output
+        self.results_text = QTextEdit()
+        self.results_text.setReadOnly(True)
+        self.results_text.setVisible(self.show_console)
+        self.log_window = None
+        self.pop_log_btn = QPushButton("Pop Out Log")
+        self.pop_log_btn.setToolTip("Show the log in its own window")
+        self.pop_log_btn.clicked.connect(self.toggle_log_popout)
+        self.pop_log_btn.setVisible(self.show_console)
+        self.center_layout.addWidget(self.pop_log_btn, alignment=Qt.AlignmentFlag.AlignRight)
+        self.center_layout.addWidget(self.results_text, stretch=1000)
+
+        # Status Label
+        initial_status = (
+            "Preparing shortcut launch..."
+            if self._shortcut_launch_pending
+            else ("Loading profile and textures..." if is_logged_in else "Ready to launch.")
+        )
+        self.status_label = QLabel(initial_status)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.status_label.setMinimumWidth(660) # Forces center pane width >= 660
+        self.center_layout.addWidget(self.status_label)
+        
+        self.warning_label = QLabel("Warning: This specific version will not automatically update.")
+        self.warning_label.setStyleSheet("color: #cc8800; font-style: italic;")
+        self.warning_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.warning_label.setVisible(False)
+        self.center_layout.addWidget(self.warning_label)
+
+        # Play Button and Stop Button Layout (placed cleanly inside play_launch_card!)
+        self.action_layout = QHBoxLayout()
+        self.action_layout.setSpacing(8)
+        self.play_button = QPushButton("▶  PLAY MINECRAFT")
+        self.play_button.setMinimumHeight(38)
+        self.play_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.play_button.clicked.connect(self.start_launch_sequence)
+
+        self.stop_button = QPushButton("Stop Game")
+        self.stop_button.setMinimumHeight(38)
+        self.stop_button.setStyleSheet("color: #cc0000; font-weight: bold;")
+        self.stop_button.clicked.connect(self.stop_running_games)
+        self.stop_button.setVisible(False)
+
+        self.setup_quick_play()
+        self.action_layout.addWidget(self.play_button, stretch=3)
+        self.action_layout.addWidget(self.stop_button, stretch=1)
+        if hasattr(self, "_play_launch_card_layout"):
+            self._play_launch_card_layout.addLayout(self.action_layout)
+        else:
+            self.center_layout.addLayout(self.action_layout)
+
+        # Running Minecraft Instances section (shown when >1 instance is running)
+        self.instances_group = QGroupBox("Running Minecraft Instances")
+        self.instances_layout = QVBoxLayout(self.instances_group)
+        self.instances_layout.setContentsMargins(10, 8, 10, 8)
+        self.instances_layout.setSpacing(6)
+        self.instances_group.setVisible(False)
+        self.center_layout.addWidget(self.instances_group)
+        
+        # Dummy widget to enforce minimum center pane width of 660
+        self.dummy_width_widget = QWidget()
+        self.dummy_width_widget.setFixedSize(660, 0)
+        self.center_layout.addWidget(self.dummy_width_widget)
+        self.center_layout.insertStretch(self.center_layout.indexOf(self.status_label), 1)
+
+        # Add Play tab upfront and construct Profiles & Content lazily on first switch/access
+        self._profiles_tab_widget = None
+        self._profiles_tab_placeholder = QWidget()
+        self._profiles_tab_placeholder.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.main_tabs.addTab(self.play_tab_widget, "▶  Play")
+        self.main_tabs.addTab(self._profiles_tab_placeholder, "📦  Profiles && Content")
+        self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
+
+        # Put both progress bars at the very bottom of the window (below Play & Profiles tabs!)
+        self.layout.addWidget(self.step_progress_bar)
+        self.layout.addWidget(self.task_progress_bar)
+
+        # Restore persisted banner collapse preference cleanly and hide banner toggle when logged out
+        self._sync_banner_visibility_and_toggle()
+        if self._banner_collapsed:
+            self.set_banner_collapsed(True, persist=False, update_size=False)
+
+        self.update_window_size(shrink_to_fit=(self._banner_collapsed or not is_logged_in))
+        
+        # Pipeline State
+        self.pipeline_steps = []
+        self.current_step = 0
+        self.selected_version = "1.21.1"
+        
+        self.load_versions(defer_versions_browser=True, startup_cache_only=True)
+        if self._has_profiles_tab():
+            self.select_loader("none")
+        else:
+            self._active_loader_id = "none"
+            self._versions_browser_dirty = True
+        self.refresh_play_install_queue()
+
+        if self._startup_args:
+            self.apply_startup_args(self._startup_args)
+
+        # Start non-blocking background auth refresh process immediately when logged in
+        if is_logged_in and not is_expired:
+            self._refresh_profile_id = get_active_profile_id()
+            self._start_background_auth_refresh()
+
+        _safe_widget_delay(self, 60, self._start_background_manifest_refresh)
+
+        # Run startup garbage collection after UI is shown
+        QTimer.singleShot(100, self.run_startup_garbage_collection)
+
+        # Update status row (bottom of the window), changelog after updates, and requirements check
+        try:
+            from launcher_update import UpdateController
+            self.update_controller = UpdateController(self)
+        except Exception as e:
+            print(f"[Warning] Update checker unavailable: {e}")
+
+        # Populate profile cards cleanly once via apply_theme() at the end of __init__
+        self._defer_profile_card_refresh = False
+        self.apply_theme()
+
+        # Periodically monitor running games / fullscreen apps / window visibility to pause heavy 3D WebGL & timers
+        self._perf_poll_timer = QTimer(self)
+        self._perf_poll_timer.setInterval(1500)
+        self._perf_poll_timer.timeout.connect(self._evaluate_game_performance_mode)
+        self._perf_poll_timer.start()
+
+    @property
+    def _loaders(self):
+        if self._loaders_cache is None:
+            self._loaders_cache = download_mod_loaders.list_mod_loaders()
+            self._loader_map_cache = {item["id"]: item for item in self._loaders_cache}
+        return self._loaders_cache
+
+    @property
+    def _loader_map(self):
+        if self._loader_map_cache is None:
+            _ = self._loaders
+        return self._loader_map_cache
+
+    def _has_versions_browser_widgets(self) -> bool:
+        return bool(getattr(self, "_versions_browser_widgets_ready", False))
+
+    def _ensure_versions_browser_widgets(self):
+        if getattr(self, "_versions_browser_widgets_ready", False):
+            return
+        self._versions_browser_widgets_ready = True
+
         self.left_versions_panel = QGroupBox("Minecraft Versions (Multi-Select)")
         self.left_versions_panel.setMinimumWidth(220)
         left_panel_layout = QVBoxLayout(self.left_versions_panel)
@@ -537,42 +726,13 @@ class LauncherGUI(QMainWindow):
         self.loader_versions_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.loader_versions_list.currentItemChanged.connect(lambda _c, _p: self._update_mod_loader_buttons())
         self.loader_versions_list.itemSelectionChanged.connect(lambda: self._update_mod_loader_buttons())
-        self.loader_versions_list.itemDoubleClicked.connect(lambda _it: self.profiles_tab._queue_selected_multi() if hasattr(self, "profiles_tab") else None)
+        self.loader_versions_list.itemDoubleClicked.connect(lambda _it: self._profiles_tab_widget._queue_selected_multi() if self._has_profiles_tab() else None)
         right_panel_layout.addWidget(self.loader_versions_list, stretch=1)
 
         self.loader_install_status = QLabel("Select a Mod Loader above to view builds.")
         self.loader_install_status.setWordWrap(True)
         right_panel_layout.addWidget(self.loader_install_status)
 
-        # Load profiles into preview cards & queue
-        self.reload_profiles_combo()
-
-        # Bottom Step & Task Progress Bars (added to root layout below tabs!)
-        self.step_progress_bar = QProgressBar()
-        self.step_progress_bar.setTextVisible(True)
-        self.step_progress_bar.setRange(0, 100)
-        self.step_progress_bar.setValue(0)
-        self.step_progress_bar.setVisible(False)
-
-        self.task_progress_bar = QProgressBar()
-        self.task_progress_bar.setTextVisible(True)
-        self.task_progress_bar.setRange(0, 100)
-        self.task_progress_bar.setValue(0)
-        self.task_progress_bar.setFormat("Current Task: %p%")
-        self.task_progress_bar.setVisible(False)
-        
-        self.banner_widget = None
-        if self._shortcut_launch_pending:
-            self.step_progress_bar.setVisible(True)
-            self.step_progress_bar.setRange(0, 0)
-            self.step_progress_bar.setFormat("Preparing shortcut launch...")
-        elif is_logged_in:
-            self.step_progress_bar.setVisible(True)
-            self.step_progress_bar.setValue(10)
-            self.step_progress_bar.setFormat("Loading profile and textures... (%p%)")
-        QTimer.singleShot(0, self.update_profile_banner)
-
-        # Middle Mod Loaders Panel: 5 Popular Loaders upfront + Collapsible Legacy/Specialty Loaders drawer
         self.mod_loaders_group = QGroupBox("Choose Vanilla or Mod Loader")
         ml_vbox = QVBoxLayout(self.mod_loaders_group)
         ml_vbox.setContentsMargins(10, 10, 10, 8)
@@ -663,129 +823,115 @@ class LauncherGUI(QMainWindow):
         lf_layout.addRow("Agent Args:", self.agent_args_edit)
         self.local_file_box.setVisible(False)
         ml_vbox.addWidget(self.local_file_box)
-        # Note: self.mod_loaders_group is placed inside Profiles -> Versions tab!
+        self._update_loader_option_counts()
 
-        # Console Output
-        self.results_text = QTextEdit()
-        self.results_text.setReadOnly(True)
-        self.results_text.setVisible(self.show_console)
-        self.log_window = None
-        self.pop_log_btn = QPushButton("Pop Out Log")
-        self.pop_log_btn.setToolTip("Show the log in its own window")
-        self.pop_log_btn.clicked.connect(self.toggle_log_popout)
-        self.pop_log_btn.setVisible(self.show_console)
-        self.center_layout.addWidget(self.pop_log_btn, alignment=Qt.AlignmentFlag.AlignRight)
-        self.center_layout.addWidget(self.results_text, stretch=1000)
+    _LAZY_BROWSER_WIDGETS = {
+        "left_versions_panel", "right_loader_panel", "mod_loaders_group",
+        "mc_versions_list", "loader_versions_list", "loader_buttons", "loader_btn_group",
+        "no_mods_btn", "more_loaders_toggle_btn", "more_loaders_container",
+        "local_file_box", "local_file_edit", "browse_local_btn", "agent_args_edit",
+        "mc_search_edit", "loader_search_edit", "loader_refresh_btn",
+        "loader_install_status", "loader_desc_label",
+    }
 
-        # Status Label
-        initial_status = (
-            "Preparing shortcut launch..."
-            if self._shortcut_launch_pending
-            else ("Loading profile and textures..." if is_logged_in else "Ready to launch.")
-        )
-        self.status_label = QLabel(initial_status)
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self.status_label.setMinimumWidth(660) # Forces center pane width >= 660
-        self.center_layout.addWidget(self.status_label)
-        
-        self.warning_label = QLabel("Warning: This specific version will not automatically update.")
-        self.warning_label.setStyleSheet("color: #cc8800; font-style: italic;")
-        self.warning_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self.warning_label.setVisible(False)
-        self.center_layout.addWidget(self.warning_label)
+    def __getattr__(self, name: str):
+        if name in self._LAZY_BROWSER_WIDGETS:
+            self._ensure_versions_browser_widgets()
+            return object.__getattribute__(self, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
-        # Play Button and Stop Button Layout (placed cleanly inside play_launch_card!)
-        self.action_layout = QHBoxLayout()
-        self.action_layout.setSpacing(8)
-        self.play_button = QPushButton("▶  PLAY MINECRAFT")
-        self.play_button.setMinimumHeight(38)
-        self.play_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.play_button.clicked.connect(self.start_launch_sequence)
+    def _has_profiles_tab(self) -> bool:
+        return getattr(self, "_profiles_tab_widget", None) is not None
 
-        self.stop_button = QPushButton("Stop Game")
-        self.stop_button.setMinimumHeight(38)
-        self.stop_button.setStyleSheet("color: #cc0000; font-weight: bold;")
-        self.stop_button.clicked.connect(self.stop_running_games)
-        self.stop_button.setVisible(False)
+    def _ensure_profiles_tab(self):
+        pt = getattr(self, "_profiles_tab_widget", None)
+        if pt is not None:
+            return pt
+        self._ensure_versions_browser_widgets()
+        from backend.ui.profiles_tab import ProfilesManagerTab
 
-        self.setup_quick_play()
-        self.action_layout.addWidget(self.play_button, stretch=3)
-        self.action_layout.addWidget(self.stop_button, stretch=1)
-        if hasattr(self, "_play_launch_card_layout"):
-            self._play_launch_card_layout.addLayout(self.action_layout)
-        else:
-            self.center_layout.addLayout(self.action_layout)
+        pt = ProfilesManagerTab(self)
+        self._profiles_tab_widget = pt
+        if hasattr(self, "main_tabs") and getattr(self, "_profiles_tab_placeholder", None) is not None:
+            idx = self.main_tabs.indexOf(self._profiles_tab_placeholder)
+            if idx >= 0:
+                was_cur = self.main_tabs.currentIndex() == idx
+                self.main_tabs.blockSignals(True)
+                self.main_tabs.removeTab(idx)
+                self.main_tabs.insertTab(idx, pt, "📦  Profiles && Content")
+                if was_cur:
+                    self.main_tabs.setCurrentIndex(idx)
+                self.main_tabs.blockSignals(False)
+            self._profiles_tab_placeholder.deleteLater()
+            self._profiles_tab_placeholder = None
+        on_tab = bool(hasattr(self, "main_tabs") and self.main_tabs.currentWidget() is pt)
+        pol = QSizePolicy.Policy.Preferred if on_tab else QSizePolicy.Policy.Ignored
+        pt.setSizePolicy(pol, pol)
+        if hasattr(pt, "apply_theme_styles"):
+            pt.apply_theme_styles(get_effective_is_dark())
+        if getattr(self, "_versions_browser_dirty", False):
+            self._flush_versions_browser_if_dirty()
+        elif getattr(self, "_active_loader_id", "none") == "none" and not getattr(self, "_all_mc_versions", None):
+            self._populate_mc_versions_for_none()
+        return pt
 
-        # Running Minecraft Instances section (shown when >1 instance is running)
-        self.instances_group = QGroupBox("Running Minecraft Instances")
-        self.instances_layout = QVBoxLayout(self.instances_group)
-        self.instances_layout.setContentsMargins(10, 8, 10, 8)
-        self.instances_layout.setSpacing(6)
-        self.instances_group.setVisible(False)
-        self.center_layout.addWidget(self.instances_group)
-        
-        # Dummy widget to enforce minimum center pane width of 660
-        self.dummy_width_widget = QWidget()
-        self.dummy_width_widget.setFixedSize(660, 0)
-        self.center_layout.addWidget(self.dummy_width_widget)
-        self.center_layout.insertStretch(self.center_layout.indexOf(self.status_label), 1)
+    @property
+    def profiles_tab(self):
+        return self._ensure_profiles_tab()
 
-        # Add Play & Profiles tabs (Profiles -> Versions tab hosts mod_loaders_group, left_versions_panel & right_loader_panel)
-        self.profiles_tab = ProfilesManagerTab(self)
-        self.main_tabs.addTab(self.play_tab_widget, "▶  Play")
-        self.main_tabs.addTab(self.profiles_tab, "📦  Profiles && Content")
-        self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
+    def _start_background_auth_refresh(self):
+        if getattr(self, "_is_closing", False):
+            return
+        if self._is_launch_or_auth_busy() or getattr(self, "refresh_process", None) is not None:
+            return
+        prof_id = getattr(self, "_refresh_profile_id", None) or get_active_profile_id()
+        self._refresh_profile_id = prof_id
+        self.refresh_process = QProcess()
+        self.refresh_process.setProgram(get_python_cli_executable())
+        refresh_head = "--internal-ms-auth" if getattr(sys, "frozen", False) else get_script_path("ms_accounts.py")
+        self.refresh_process.setArguments([refresh_head, "--json", "--silent", "--profile", prof_id])
+        self.refresh_process.readyReadStandardOutput.connect(self.handle_refresh_stdout)
+        self.refresh_process.start()
 
-        # Put both progress bars at the very bottom of the window (below Play & Profiles tabs!)
-        self.layout.addWidget(self.step_progress_bar)
-        self.layout.addWidget(self.task_progress_bar)
-
-        # Restore persisted banner collapse preference cleanly and hide banner toggle when logged out
-        self._sync_banner_visibility_and_toggle()
-        if self._banner_collapsed:
-            self.set_banner_collapsed(True, persist=False, update_size=False)
-
-        self.update_window_size(shrink_to_fit=(self._banner_collapsed or not is_logged_in))
-        
-        # Pipeline State
-        self.pipeline_steps = []
-        self.current_step = 0
-        self.selected_version = "1.21.1"
-        
-        self.load_versions()
-        self.select_loader("none")
-        self.refresh_play_install_queue()
-
-        if self._startup_args:
-            self.apply_startup_args(self._startup_args)
-
-        # Start a silent background refresh to update skin/presence (never show interactive login popups on startup)
-        if is_logged_in and not is_expired:
-            self._refresh_profile_id = get_active_profile_id()
-            self.refresh_process = QProcess()
-            self.refresh_process.setProgram(get_python_cli_executable())
-            refresh_head = "--internal-ms-auth" if getattr(sys, "frozen", False) else get_script_path("ms_accounts.py")
-            self.refresh_process.setArguments([refresh_head, "--json", "--silent", "--profile", self._refresh_profile_id])
-            self.refresh_process.readyReadStandardOutput.connect(self.handle_refresh_stdout)
-            self.refresh_process.start()
-
-        # Run startup garbage collection after UI is shown
-        QTimer.singleShot(100, self.run_startup_garbage_collection)
-
-        # Update status row (bottom of the window), changelog after updates, and requirements check
+    def _start_background_manifest_refresh(self):
+        if getattr(self, "_is_closing", False) or getattr(self, "_manifest_worker", None) is not None:
+            return
+        if self._is_launch_or_auth_busy():
+            return
+        # Skip network fetch if manifest is already fresh (<30 min) on disk/memory
         try:
-            from launcher_update import UpdateController
-            self.update_controller = UpdateController(self)
-        except Exception as e:
-            print(f"[Warning] Update checker unavailable: {e}")
+            import time as _t
+            cache_file = ROOT_DIR / ".cache" / "version_manifest.json"
+            if getattr(self, "_available_versions_cache", None) and cache_file.exists():
+                if (_t.time() - cache_file.stat().st_mtime) < 1800:
+                    return
+        except Exception:
+            pass
 
-        self.apply_theme()
+        parent_ref = self
 
-        # Periodically monitor running games / fullscreen apps / window visibility to pause heavy 3D WebGL & timers
-        self._perf_poll_timer = QTimer(self)
-        self._perf_poll_timer.setInterval(1500)
-        self._perf_poll_timer.timeout.connect(self._evaluate_game_performance_mode)
-        self._perf_poll_timer.start()
+        class _ManifestRefreshWorker(QtCore.QThread):
+            ready = QtCore.pyqtSignal(list)
+
+            def run(self_w):
+                try:
+                    vers = list(get_available_versions() or [])
+                except Exception:
+                    vers = []
+                self_w.ready.emit(vers)
+
+        worker = _ManifestRefreshWorker(self)
+        self._manifest_worker = worker
+
+        def _on_done(vers: list):
+            if parent_ref._manifest_worker is worker:
+                parent_ref._manifest_worker = None
+            if vers and vers != getattr(parent_ref, "_available_versions_cache", []):
+                parent_ref._available_versions_cache = vers
+                parent_ref.load_versions(defer_versions_browser=not parent_ref._has_profiles_tab())
+
+        worker.ready.connect(_on_done)
+        self._track_and_start_loader_worker(worker)
 
     def _is_launch_or_auth_busy(self) -> bool:
         return bool(
@@ -958,8 +1104,8 @@ class LauncherGUI(QMainWindow):
             stop_col = "#ff6b6b" if is_dark else "#cc0000"
             self.stop_button.setStyleSheet(f"color: {stop_col}; font-weight: bold;")
         self._apply_redesign_theme(is_dark)
-        if hasattr(self, "profiles_tab") and hasattr(self.profiles_tab, "apply_theme_styles"):
-            self.profiles_tab.apply_theme_styles(is_dark)
+        if self._has_profiles_tab() and hasattr(self._profiles_tab_widget, "apply_theme_styles"):
+            self._profiles_tab_widget.apply_theme_styles(is_dark)
         if getattr(self, "banner_widget", None) and hasattr(self.banner_widget, "apply_theme"):
             self.banner_widget.apply_theme(is_dark)
         if getattr(self, "update_controller", None) and hasattr(self.update_controller, "apply_theme"):
@@ -1058,22 +1204,26 @@ class LauncherGUI(QMainWindow):
         if profile_name is None:
             profile_name = getattr(self, "_browser_profile_name", None)
         self._installed_info = collect_profile_installed_info(profile_name=profile_name)
-        self._update_loader_option_counts()
+        if self._has_versions_browser_widgets():
+            self._update_loader_option_counts()
         return self._installed_info
 
     def _refresh_browser_for_profile(self, pname: str):
         """Refresh the Versions & Mod Loaders browser highlights & counts for the selected profile in Profiles tab."""
         self._browser_profile_name = pname
         self._refresh_installed_info(profile_name=pname)
-        if getattr(self, "_active_loader_id", "none") == "none" and hasattr(self, "mc_versions_list"):
+        if not self._has_versions_browser_widgets():
+            self._versions_browser_dirty = True
+            return
+        if getattr(self, "_active_loader_id", "none") == "none":
             self._populate_mc_versions_for_none()
-        elif hasattr(self, "mc_versions_list") and getattr(self, "_all_mc_versions", None):
+        elif getattr(self, "_all_mc_versions", None):
             self._filter_mc_versions_panel()
-            if hasattr(self, "loader_versions_list") and getattr(self, "_all_loader_versions", None):
+            if getattr(self, "_all_loader_versions", None):
                 self._filter_loader_versions_panel()
 
     def _update_loader_option_counts(self):
-        if not hasattr(self, "loader_buttons") or not hasattr(self, "_loader_base_names"):
+        if not self._has_versions_browser_widgets():
             return
         by_loader = (self._installed_info or {}).get("by_loader") or {}
         for lid, btn in self.loader_buttons.items():
@@ -1085,6 +1235,7 @@ class LauncherGUI(QMainWindow):
         loader_id = (loader_id or "none").lower().strip()
         if loader_id != "none" and loader_id not in self._loader_map:
             return
+        self._ensure_versions_browser_widgets()
         self._active_loader_id = loader_id
         for lid, btn in self.loader_buttons.items():
             btn.setChecked(lid == loader_id)
@@ -1502,7 +1653,7 @@ class LauncherGUI(QMainWindow):
         )
 
     def _update_mod_loader_buttons(self):
-        if not hasattr(self, "loader_buttons"):
+        if not self._has_versions_browser_widgets():
             return
         installing = self._is_mod_loader_installing()
         busy = self._is_launch_or_auth_busy()
@@ -1520,16 +1671,16 @@ class LauncherGUI(QMainWindow):
         self.loader_refresh_btn.setEnabled(not installing and not busy and is_mod)
         for btn in self.loader_buttons.values():
             btn.setEnabled(not installing and not busy)
-        if hasattr(self, "profiles_tab"):
-            pt = self.profiles_tab
+        if self._has_profiles_tab():
+            pt = self._profiles_tab_widget
             for b_name in ("queue_selected_multi_btn", "launch_selected_multi_btn"):
                 b = getattr(pt, b_name, None)
                 if b is not None:
                     b.setEnabled(can_install)
 
     def _start_loader_install(self):
-        if hasattr(self, "profiles_tab"):
-            self.profiles_tab._queue_selected_multi()
+        if self._has_profiles_tab():
+            self._profiles_tab_widget._queue_selected_multi()
 
     def _on_loader_install_progress(self, pct: int, msg: str):
         self.loader_install_status.setText(msg)
@@ -1558,8 +1709,9 @@ class LauncherGUI(QMainWindow):
                     self.on_version_changed(idx)
             if not self._is_launch_or_auth_busy():
                 self.status_label.setText(f"Ready to launch {ver_id}.")
-            if hasattr(self, "profiles_tab"):
-                self.profiles_tab.refresh_profiles(self.profiles_tab._selected_profile_name())
+            if self._has_profiles_tab():
+                pt = self._profiles_tab_widget
+                pt.refresh_profiles(pt._selected_profile_name())
             QMessageBox.information(self, "Mod Loader Installed", f"{msg}\n\nSelected version:\n{ver_id}")
         else:
             self.loader_install_status.setText(f"Failed: {msg}")
@@ -1574,11 +1726,12 @@ class LauncherGUI(QMainWindow):
             self.select_loader(self._loaders[0]["id"])
 
     def open_versions_browser_tab(self):
-        if hasattr(self, "main_tabs") and hasattr(self, "profiles_tab"):
-            self.profiles_tab.refresh_profiles()
-            if hasattr(self.profiles_tab, "versions_tab") and hasattr(self.profiles_tab, "profile_subtabs"):
-                self.profiles_tab.profile_subtabs.setCurrentWidget(self.profiles_tab.versions_tab)
-            self.main_tabs.setCurrentWidget(self.profiles_tab)
+        if hasattr(self, "main_tabs"):
+            pt = self._ensure_profiles_tab()
+            pt.refresh_profiles()
+            if hasattr(pt, "versions_tab") and hasattr(pt, "profile_subtabs"):
+                pt.profile_subtabs.setCurrentWidget(pt.versions_tab)
+            self.main_tabs.setCurrentWidget(pt)
 
     def open_create_shortcut_dialog(self):
         dlg = CreateShortcutDialog(self)
@@ -1647,6 +1800,8 @@ class LauncherGUI(QMainWindow):
             self.log(f"[Warning] Failed to apply shortcut arguments: {e}")
 
     def run_startup_garbage_collection(self):
+        if getattr(self, "_is_closing", False):
+            return
         if getattr(self, "_gc_thread", None) and self._gc_thread.isRunning():
             return
         active_in_use = {str(i.get("version") or "") for i in getattr(self, "running_instances", []) if i.get("version")}
@@ -1695,6 +1850,7 @@ class LauncherGUI(QMainWindow):
             pass
 
     def closeEvent(self, event):
+        self._is_closing = True
         if getattr(self, '_perf_poll_timer', None):
             try:
                 self._perf_poll_timer.stop()
@@ -1719,13 +1875,21 @@ class LauncherGUI(QMainWindow):
             except Exception:
                 pass
         try:
-            download_mod_loaders.cancel_active_installs()
+            if "download_mod_loaders" in sys.modules or "backend.download_mod_loaders" in sys.modules:
+                download_mod_loaders.cancel_active_installs()
         except Exception:
             pass
         uc = getattr(self, 'update_controller', None)
         if uc and hasattr(uc, 'cleanup'):
             try:
                 uc.cleanup()
+            except Exception:
+                pass
+        gc_t = getattr(self, "_gc_thread", None)
+        if gc_t is not None:
+            try:
+                if gc_t.isRunning():
+                    gc_t.wait(1000)
             except Exception:
                 pass
         self._wait_mod_loader_workers()
@@ -1736,6 +1900,7 @@ class LauncherGUI(QMainWindow):
                 bw.cleanup()
             except Exception:
                 pass
+        self._kill_qprocess_tree(getattr(self, 'refresh_process', None))
         self._kill_qprocess_tree(getattr(self, 'process', None))
         for inst in list(getattr(self, 'running_instances', [])):
             if inst.get('window_timer'):
@@ -2000,7 +2165,7 @@ class LauncherGUI(QMainWindow):
         if (
             not getattr(self, "_syncing_mc_selection", False)
             and getattr(self, "_active_loader_id", "none") == "none"
-            and hasattr(self, "mc_versions_list")
+            and self._has_versions_browser_widgets()
         ):
             sel_ver = self.version_combo.itemData(index)
             if sel_ver:
@@ -2298,6 +2463,8 @@ class LauncherGUI(QMainWindow):
         self._begin_auth_flow(from_launch=False, reset_progress=False)
 
     def update_profile_banner(self):
+        if getattr(self, "_is_closing", False):
+            return
         # Clear existing banner and immediately clear self.banner_widget reference
         # so QApplication.processEvents() inside banner_progress cannot touch a deleted C++ widget
         self._clear_banner_widget()
@@ -2580,22 +2747,35 @@ class LauncherGUI(QMainWindow):
         self._versions_browser_dirty = False
         browser_prof = getattr(self, "_browser_profile_name", None) or self.get_active_profile_name()
         self._refresh_installed_info(profile_name=browser_prof)
-        if getattr(self, "_active_loader_id", "none") == "none" and hasattr(self, "mc_versions_list"):
+        if not self._has_versions_browser_widgets():
+            return
+        if getattr(self, "_active_loader_id", "none") == "none":
             self._populate_mc_versions_for_none()
-        elif hasattr(self, "mc_versions_list") and getattr(self, "_all_mc_versions", None):
+        elif getattr(self, "_all_mc_versions", None):
             self._filter_mc_versions_panel()
-            if hasattr(self, "loader_versions_list") and getattr(self, "_all_loader_versions", None):
+            if getattr(self, "_all_loader_versions", None):
                 self._filter_loader_versions_panel()
 
     def _on_main_tab_changed(self, idx: int):
-        if hasattr(self, "profiles_tab") and hasattr(self, "main_tabs") and self.main_tabs.widget(idx) is self.profiles_tab:
-            self.profiles_tab.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        cur_w = self.main_tabs.widget(idx) if hasattr(self, "main_tabs") else None
+        is_prof_tab = (
+            cur_w is not None
+            and (
+                cur_w is getattr(self, "_profiles_tab_placeholder", None)
+                or (self._has_profiles_tab() and cur_w is self._profiles_tab_widget)
+            )
+        )
+        if is_prof_tab:
+            was_built = self._has_profiles_tab()
+            pt = self._ensure_profiles_tab()
+            pt.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            if was_built and getattr(self, "_profiles_tab_dirty", False):
+                pt.refresh_profiles(self.get_active_profile_name())
             self._profiles_tab_dirty = False
-            self.profiles_tab.refresh_profiles(self.get_active_profile_name())
-            self.profiles_tab.sync_dev_mode_tab()
+            pt.sync_dev_mode_tab()
             self._flush_versions_browser_if_dirty()
-        elif hasattr(self, "profiles_tab"):
-            self.profiles_tab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        elif self._has_profiles_tab():
+            self._profiles_tab_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.update_window_size()
 
     def _apply_profile_preferences(self, profile_name: str = None):
@@ -2622,11 +2802,11 @@ class LauncherGUI(QMainWindow):
     def _compute_layout_minimums(self):
         """Return (min_w, min_h, hint) reflecting active tab & top banner collapse state."""
         on_profiles_tab = bool(hasattr(self, "main_tabs") and self.main_tabs.currentIndex() == 1)
-        if hasattr(self, "profiles_tab"):
+        if self._has_profiles_tab():
             pol = QSizePolicy.Policy.Preferred if on_profiles_tab else QSizePolicy.Policy.Ignored
-            self.profiles_tab.setSizePolicy(pol, pol)
+            self._profiles_tab_widget.setSizePolicy(pol, pol)
 
-        for w_name in ("top_banner_wrapper", "center_panel", "play_tab_widget", "profiles_tab", "main_tabs", "central_widget"):
+        for w_name in ("top_banner_wrapper", "center_panel", "play_tab_widget", "_profiles_tab_widget", "main_tabs", "central_widget"):
             w = getattr(self, w_name, None)
             if w is not None:
                 w.updateGeometry()
@@ -2696,7 +2876,7 @@ class LauncherGUI(QMainWindow):
             QTimer.singleShot(400, _again)
             QTimer.singleShot(1500, _again)
 
-    def load_versions(self, force_manifest_refresh: bool = False, defer_versions_browser: bool = False):
+    def load_versions(self, force_manifest_refresh: bool = False, defer_versions_browser: bool = False, startup_cache_only: bool = False):
         old_selected = self.version_combo.currentData()
         if old_selected is None and self.remember_version and self.last_played_version:
             old_selected = self.last_played_version
@@ -2707,7 +2887,11 @@ class LauncherGUI(QMainWindow):
         if not force_manifest_refresh and getattr(self, "_available_versions_cache", None):
             versions = list(self._available_versions_cache)
         else:
-            versions = list(get_available_versions() or [])
+            if startup_cache_only:
+                with version_manifest_cache_only():
+                    versions = list(get_available_versions() or [])
+            else:
+                versions = list(get_available_versions() or [])
             self._available_versions_cache = versions
         self.is_offline = not bool(versions)
 
@@ -2716,7 +2900,9 @@ class LauncherGUI(QMainWindow):
         by_id = installed_info.get("by_id") or {}
 
         # Version dropdown shows downloaded versions AND downloaded dynamic ('Latest ...' / loader channel) configurations
-        loader_names = {item["id"]: item["name"] for item in self._loaders}
+        loader_names = dict(LOADER_DISPLAY_NAMES)
+        if getattr(self, "_loaders_cache", None):
+            loader_names.update({item["id"]: item["name"] for item in self._loaders_cache})
         loader_names["none"] = "Vanilla"
         config = load_launcher_config()
         hide_date = config.get("hide_release_date", False)
@@ -2755,25 +2941,26 @@ class LauncherGUI(QMainWindow):
         )
         self.log(mode_msg)
 
-        # Refresh Versions & Loaders browser panels (defer if caller is switching profiles on Play tab)
+        # Refresh Versions & Loaders browser panels (defer if caller is switching profiles on Play tab or Profiles tab not yet built)
         on_profiles_tab = bool(
             hasattr(self, "main_tabs")
-            and hasattr(self, "profiles_tab")
-            and self.main_tabs.currentWidget() is self.profiles_tab
+            and self._has_profiles_tab()
+            and self.main_tabs.currentWidget() is self._profiles_tab_widget
         )
-        if defer_versions_browser and not on_profiles_tab:
+        if (defer_versions_browser or not self._has_profiles_tab()) and not on_profiles_tab:
             self._versions_browser_dirty = True
         else:
             self._versions_browser_dirty = False
             browser_prof = getattr(self, "_browser_profile_name", None) or active_prof
             if browser_prof != active_prof:
                 self._refresh_installed_info(profile_name=browser_prof)
-            if getattr(self, "_active_loader_id", "none") == "none" and hasattr(self, "mc_versions_list"):
-                self._populate_mc_versions_for_none()
-            elif hasattr(self, "mc_versions_list") and getattr(self, "_all_mc_versions", None):
-                self._filter_mc_versions_panel()
-                if hasattr(self, "loader_versions_list") and getattr(self, "_all_loader_versions", None):
-                    self._filter_loader_versions_panel()
+            if self._has_versions_browser_widgets():
+                if getattr(self, "_active_loader_id", "none") == "none":
+                    self._populate_mc_versions_for_none()
+                elif getattr(self, "_all_mc_versions", None):
+                    self._filter_mc_versions_panel()
+                    if getattr(self, "_all_loader_versions", None):
+                        self._filter_loader_versions_panel()
 
         # Ensure UI updates to reflect the initially selected version
         self.on_version_changed(self.version_combo.currentIndex())
@@ -2805,8 +2992,8 @@ class LauncherGUI(QMainWindow):
         ensure_profile_links(profile_name)
         on_profiles_tab = bool(
             hasattr(self, "main_tabs")
-            and hasattr(self, "profiles_tab")
-            and self.main_tabs.currentWidget() is self.profiles_tab
+            and self._has_profiles_tab()
+            and self.main_tabs.currentWidget() is self._profiles_tab_widget
         )
         self._defer_profile_card_refresh = True
         try:
@@ -2817,12 +3004,11 @@ class LauncherGUI(QMainWindow):
             self._defer_profile_card_refresh = False
         self.refresh_profile_cards()
         self.refresh_play_install_queue()
-        if hasattr(self, "profiles_tab"):
-            if on_profiles_tab:
-                self._profiles_tab_dirty = False
-                self.profiles_tab.refresh_profiles(profile_name)
-            else:
-                self._profiles_tab_dirty = True
+        if self._has_profiles_tab() and on_profiles_tab:
+            self._profiles_tab_dirty = False
+            self._profiles_tab_widget.refresh_profiles(profile_name)
+        else:
+            self._profiles_tab_dirty = True
 
     def reload_profiles_combo(self):
         if not getattr(self, "_defer_profile_card_refresh", False):
@@ -2836,8 +3022,8 @@ class LauncherGUI(QMainWindow):
         ensure_profile_links(pname)
         on_profiles_tab = bool(
             hasattr(self, "main_tabs")
-            and hasattr(self, "profiles_tab")
-            and self.main_tabs.currentWidget() is self.profiles_tab
+            and self._has_profiles_tab()
+            and self.main_tabs.currentWidget() is self._profiles_tab_widget
         )
         self._defer_profile_card_refresh = True
         try:
@@ -2848,12 +3034,11 @@ class LauncherGUI(QMainWindow):
             self._defer_profile_card_refresh = False
         self.refresh_profile_cards()
         self.refresh_play_install_queue()
-        if hasattr(self, "profiles_tab"):
-            if on_profiles_tab:
-                self._profiles_tab_dirty = False
-                self.profiles_tab.refresh_profiles(pname)
-            else:
-                self._profiles_tab_dirty = True
+        if self._has_profiles_tab() and on_profiles_tab:
+            self._profiles_tab_dirty = False
+            self._profiles_tab_widget.refresh_profiles(pname)
+        else:
+            self._profiles_tab_dirty = True
 
     def open_add_profile_dialog(self):
         dlg = AddProfileDialog(self, self)
@@ -2867,8 +3052,10 @@ class LauncherGUI(QMainWindow):
                 self._defer_profile_card_refresh = False
             self.refresh_profile_cards()
             self.refresh_play_install_queue()
-            if hasattr(self, "profiles_tab"):
-                self.profiles_tab.refresh_profiles(dlg.created_profile_name)
+            if self._has_profiles_tab():
+                self._profiles_tab_widget.refresh_profiles(dlg.created_profile_name)
+            else:
+                self._profiles_tab_dirty = True
 
     def _activate_profile_from_card(self, profile_name: str):
         if profile_name:
@@ -3119,8 +3306,10 @@ class LauncherGUI(QMainWindow):
             return
         remove_pending_install_items(rem_ids)
         self.refresh_play_install_queue()
-        if hasattr(self, "profiles_tab"):
-            self.profiles_tab.refresh_versions_queue()
+        if self._has_profiles_tab():
+            self._profiles_tab_widget.refresh_versions_queue()
+        else:
+            self._profiles_tab_dirty = True
         self.refresh_profile_cards()
 
     def start_batch_install(
@@ -3180,7 +3369,7 @@ class LauncherGUI(QMainWindow):
             self._monotonic_progress_active = True
             self.set_progress_visible(True)
 
-        if hasattr(self, "loader_install_status"):
+        if self._has_versions_browser_widgets():
             self.loader_install_status.setText(f"Starting install ({len(items)} item(s))...")
         self.status_label.setText(f"Installing {len(items)} item(s)...")
         self.log(f"[InstallQueue] Starting install ({len(items)} item(s))...")
@@ -3196,7 +3385,7 @@ class LauncherGUI(QMainWindow):
 
         def _on_step_prog(cur_s: int, tot_s: int, step_name: str, task_pct: float, status_str: str):
             self._apply_step_progress(cur_s, tot_s, step_name, task_pct, status_str)
-            if status_str and hasattr(self, "loader_install_status"):
+            if status_str and self._has_versions_browser_widgets():
                 self.loader_install_status.setText(status_str)
 
         def _on_item_done(qid: str, ok: bool, installed_vid: str, msg: str):
@@ -3207,9 +3396,12 @@ class LauncherGUI(QMainWindow):
             else:
                 self.log(f"[Error] Batch item failed: {msg}")
             self.load_versions()
-            if hasattr(self, "profiles_tab"):
-                self.profiles_tab.refresh_profiles(self.profiles_tab._selected_profile_name())
-                self.profiles_tab.refresh_versions_queue()
+            if self._has_profiles_tab():
+                pt = self._profiles_tab_widget
+                pt.refresh_profiles(pt._selected_profile_name())
+                pt.refresh_versions_queue()
+            else:
+                self._profiles_tab_dirty = True
             self.refresh_play_install_queue()
 
         def _on_all_done(ok_count: int, fail_count: int, last_prof: str, last_ver: str):
@@ -3232,12 +3424,15 @@ class LauncherGUI(QMainWindow):
                     self.version_combo.setCurrentIndex(sel_idx)
             if superseded_flag:
                 self.run_startup_garbage_collection()
-            if hasattr(self, "profiles_tab"):
-                self.profiles_tab.refresh_profiles(self.profiles_tab._selected_profile_name())
-                self.profiles_tab.refresh_versions_queue()
+            if self._has_profiles_tab():
+                pt = self._profiles_tab_widget
+                pt.refresh_profiles(pt._selected_profile_name())
+                pt.refresh_versions_queue()
+            else:
+                self._profiles_tab_dirty = True
             self.refresh_play_install_queue()
             summary = f"Installed {ok_count} item(s)" + (f", {fail_count} failed" if fail_count else "")
-            if hasattr(self, "loader_install_status"):
+            if self._has_versions_browser_widgets():
                 self.loader_install_status.setText(summary)
             if will_launch:
                 qp_t = (quick_play or {}).get("type") if isinstance(quick_play, dict) else None
@@ -3262,11 +3457,12 @@ class LauncherGUI(QMainWindow):
         self._track_and_start_loader_worker(worker)
 
     def open_directories_dialog(self):
-        if hasattr(self, "main_tabs") and hasattr(self, "profiles_tab"):
-            self.profiles_tab.refresh_profiles()
-            if hasattr(self.profiles_tab, "dirs_tab") and hasattr(self.profiles_tab, "profile_subtabs"):
-                self.profiles_tab.profile_subtabs.setCurrentWidget(self.profiles_tab.dirs_tab)
-            self.main_tabs.setCurrentWidget(self.profiles_tab)
+        if hasattr(self, "main_tabs"):
+            pt = self._ensure_profiles_tab()
+            pt.refresh_profiles()
+            if hasattr(pt, "dirs_tab") and hasattr(pt, "profile_subtabs"):
+                pt.profile_subtabs.setCurrentWidget(pt.dirs_tab)
+            self.main_tabs.setCurrentWidget(pt)
             return
         dialog = DirectoriesDialog(self)
         if dialog.exec():
@@ -3285,8 +3481,10 @@ class LauncherGUI(QMainWindow):
             if dlg.created_profiles:
                 self._apply_profile_preferences(dlg.created_profiles[0])
             self.refresh_profile_cards()
-            if hasattr(self, "profiles_tab"):
-                self.profiles_tab.refresh_profiles(self.get_active_profile_name())
+            if self._has_profiles_tab():
+                self._profiles_tab_widget.refresh_profiles(self.get_active_profile_name())
+            else:
+                self._profiles_tab_dirty = True
             if getattr(dlg, "open_versions_after", False):
                 self.open_versions_browser_tab()
 
@@ -3306,8 +3504,10 @@ class LauncherGUI(QMainWindow):
                 save_launcher_config(cfg)
             mark_first_time_setup_done(True)
             self.refresh_profile_cards()
-            if hasattr(self, "profiles_tab"):
-                self.profiles_tab.refresh_profiles(self.get_active_profile_name())
+            if self._has_profiles_tab():
+                self._profiles_tab_widget.refresh_profiles(self.get_active_profile_name())
+            else:
+                self._profiles_tab_dirty = True
 
     
     def open_options_dialog(self):
@@ -3376,8 +3576,8 @@ class LauncherGUI(QMainWindow):
             
             self.update_profile_banner()
             self.load_versions()
-            if hasattr(self, "profiles_tab"):
-                self.profiles_tab.sync_dev_mode_tab()
+            if self._has_profiles_tab():
+                self._profiles_tab_widget.sync_dev_mode_tab()
             if getattr(self, "_active_loader_id", "none") != "none":
                 self._reload_mc_versions_panel(refresh=False)
                 self._filter_loader_versions_panel()
@@ -3414,9 +3614,14 @@ class LauncherGUI(QMainWindow):
         if not getattr(self, "_defer_profile_card_refresh", False) and hasattr(self, "profile_cards_container"):
             self.refresh_profile_cards()
 
-        # Load Realms asynchronously so window startup & instance-close refresh stay instant
+        # Defer background Realms fetch until after paint and skip when offline/logged out
         self._realms_req_seq = getattr(self, "_realms_req_seq", 0) + 1
         req_id = self._realms_req_seq
+
+        auth_now = getattr(self, "auth_data", None) or {}
+        tok_now = auth_now.get("mc_access_token") if isinstance(auth_now, dict) else None
+        if not (tok_now and tok_now != "offline"):
+            return
 
         class _RealmsThread(QtCore.QThread):
             loaded = QtCore.pyqtSignal(int, list)
@@ -3453,9 +3658,14 @@ class LauncherGUI(QMainWindow):
                 elif prev_key and key == prev_key:
                     self.quick_play_combo.setCurrentIndex(idx)
 
-        self._realms_thread = _RealmsThread(req_id, self)
-        self._realms_thread.loaded.connect(_on_realms_loaded)
-        self._track_and_start_loader_worker(self._realms_thread)
+        def _start_realms_worker():
+            if getattr(self, "_is_closing", False) or req_id != getattr(self, "_realms_req_seq", 0):
+                return
+            self._realms_thread = _RealmsThread(req_id, self)
+            self._realms_thread.loaded.connect(_on_realms_loaded)
+            self._track_and_start_loader_worker(self._realms_thread)
+
+        _safe_widget_delay(self, 250, _start_realms_worker)
 
     def _format_log_line(self, line: str) -> str:
         cleaned = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', str(line or ""))
@@ -4501,6 +4711,8 @@ class LauncherGUI(QMainWindow):
         )
         loading_layout.addWidget(self.loading_label)
         
+        from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineScript
+        from PyQt6.QtWebEngineWidgets import QWebEngineView
         from utils import get_active_profile_id
         active_id = get_active_profile_id()
 
@@ -4509,7 +4721,14 @@ class LauncherGUI(QMainWindow):
         if not self._browser_login_hint:
             # Off-the-record profile so prior sessions cannot silently log in the wrong user
             if "__ephemeral__" not in self._profile_cache:
-                self._profile_cache["__ephemeral__"] = QWebEngineProfile()
+                ep_prof = QWebEngineProfile()
+                try:
+                    ep_prof.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+                    ep_prof.setHttpCacheMaximumSize(8 * 1024 * 1024)
+                    ep_prof.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies)
+                except Exception:
+                    pass
+                self._profile_cache["__ephemeral__"] = ep_prof
             self.web_profile = self._profile_cache["__ephemeral__"]
             try:
                 self.web_profile.cookieStore().deleteAllCookies()
@@ -4522,10 +4741,13 @@ class LauncherGUI(QMainWindow):
                 p = QWebEngineProfile(active_id)
                 p.setPersistentStoragePath(profile_path)
                 p.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
+                try:
+                    p.setHttpCacheMaximumSize(16 * 1024 * 1024)
+                except Exception:
+                    pass
                 self._profile_cache[active_id] = p
             self.web_profile = self._profile_cache[active_id]
-        
-        from PyQt6.QtWebEngineCore import QWebEngineScript
+
         from ms_accounts import build_webauthn_js_hook
         script = QWebEngineScript()
         script.setSourceCode(build_webauthn_js_hook(auto_fallback_ms=3500 if os.name != "nt" else 0))
@@ -4917,6 +5139,22 @@ class LauncherGUI(QMainWindow):
                 self.browser_window.hide()
             self._update_auth_progress(55.0, "Completing sign-in and fetching Minecraft profile...")
             QApplication.processEvents()
+
+def __getattr__(name: str):
+    if name == "ProfilesManagerTab":
+        from backend.ui.profiles_tab import ProfilesManagerTab
+        return ProfilesManagerTab
+    if name == "CustomWebPage":
+        from backend.ui.widgets import CustomWebPage
+        return CustomWebPage
+    if name == "QWebEngineView":
+        from PyQt6.QtWebEngineWidgets import QWebEngineView
+        return QWebEngineView
+    if name in ("QWebEngineProfile", "QWebEnginePage"):
+        from PyQt6 import QtWebEngineCore
+        return getattr(QtWebEngineCore, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 if __name__ == '__main__':
     if '--internal-ms-auth' in sys.argv[1:]:

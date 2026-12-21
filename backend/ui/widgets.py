@@ -23,11 +23,34 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
-from PyQt6.QtWebEngineWidgets import QWebEngineView
-
 from backend.ui._compat import get_image_path
 from backend.ui.theme import _safe_widget_delay, get_theme_window_bg_hex
+
+
+_CUSTOM_WEB_PAGE_CLS = None
+
+
+def _get_custom_web_page_cls():
+    """Create CustomWebPage lazily so importing widgets does not eagerly pull Chromium/QtWebEngine."""
+    global _CUSTOM_WEB_PAGE_CLS
+    if _CUSTOM_WEB_PAGE_CLS is not None:
+        return _CUSTOM_WEB_PAGE_CLS
+    from PyQt6.QtWebEngineCore import QWebEnginePage
+
+    class CustomWebPage(QWebEnginePage):
+        def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
+            if "THREE.WebGLProgram" in message or "warning X4713" in message or "Sample Bias" in message:
+                return
+            super().javaScriptConsoleMessage(level, message, lineNumber, sourceID)
+
+    _CUSTOM_WEB_PAGE_CLS = CustomWebPage
+    return _CUSTOM_WEB_PAGE_CLS
+
+
+def __getattr__(name: str):
+    if name == "CustomWebPage":
+        return _get_custom_web_page_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _append_plain_log_line(text_edit: QTextEdit, line: str):
@@ -41,13 +64,19 @@ def _append_plain_log_line(text_edit: QTextEdit, line: str):
 
 
 
-def _configure_skin_webview(web_view: QWebEngineView, bg_hex: Optional[str] = None):
-    """Configure QWebEngineView with file:// texture access, WebGL, and theme-matched background."""
+def _configure_skin_webview(web_view, bg_hex: Optional[str] = None):
+    """Configure QWebEngineView with file:// texture access, WebGL, bounded RAM cache, and theme background."""
+    from PyQt6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings
+
     profile = web_view.page().profile() if web_view.page() else QWebEngineProfile.defaultProfile()
-    page = CustomWebPage(profile, web_view)
+    try:
+        profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+        profile.setHttpCacheMaximumSize(8 * 1024 * 1024)
+    except Exception:
+        pass
+    page = _get_custom_web_page_cls()(profile, web_view)
     web_view.setPage(page)
     try:
-        from PyQt6.QtWebEngineCore import QWebEngineSettings
         settings = web_view.settings()
         for attr_name in (
             "LocalContentCanAccessFileUrls",
@@ -311,16 +340,6 @@ def _build_grouped_picker_controls(summary_text: str, tree_widget: GroupedInstal
         rescan_btn.clicked.connect(rescan_fn)
         hdr.addWidget(rescan_btn)
     return hdr, summary_lbl, select_all_cb, expand_btn, collapse_btn, rescan_btn
-
-
-
-class CustomWebPage(QWebEnginePage):
-    def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
-        if "THREE.WebGLProgram" in message or "warning X4713" in message or "Sample Bias" in message:
-            return
-        # print(f"JS Console [{level}]: {message} (line {lineNumber})")
-        super().javaScriptConsoleMessage(level, message, lineNumber, sourceID)
-
 
 
 class LocatorBarWidget(QWidget):

@@ -32,7 +32,6 @@ from utils import (
     DOWNLOAD_DIR,
     verify_sha1
 )
-import requests
 
 # Global settings
 dev_mode = False

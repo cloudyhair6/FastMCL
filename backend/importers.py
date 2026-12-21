@@ -39,7 +39,12 @@ from config import (  # noqa: E402
     runtime_root_dir,
     runtime_save_config,
 )
-from download_mods import _inspect_jar_mod_hint  # noqa: E402
+
+
+def _inspect_jar_mod_hint(jar_path: Path):
+    from download_mods import _inspect_jar_mod_hint as _impl
+
+    return _impl(jar_path)
 from profiles import (  # noqa: E402
     build_profile_dirs,
     ensure_profile_links,

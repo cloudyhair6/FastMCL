@@ -332,29 +332,43 @@ def inspect_profile_directory_links(profile_name: str) -> list[dict]:
         ("java", "Java Runtimes", "shared_engine"),
     ]
 
+    _resolved_cache: dict[Path, str] = {}
+
+    def _resolve_str(p: Path) -> str:
+        s = _resolved_cache.get(p)
+        if s is None:
+            try:
+                s = str(p.resolve())
+            except Exception:
+                s = str(p)
+            _resolved_cache[p] = s
+        return s
+
     reverse_users: dict[tuple[str, str], list[str]] = {}
     for other_name in profiles.keys():
         if other_name == profile_name:
             continue
         for k, _, _cat in dir_defs:
             try:
-                rp = str(runtime_get_dir(k, profile_name=other_name).resolve())
+                rp = _resolve_str(runtime_get_dir(k, profile_name=other_name))
                 reverse_users.setdefault((k, rp), []).append(other_name)
             except Exception:
                 pass
 
     results: list[dict] = []
     base_dir = runtime_get_dir("base", profile_name=profile_name)
+    base_vers_resolved = _resolve_str(base_dir / "versions")
+    prof_vers_resolved = _resolve_str(runtime_get_dir("versions", profile_name=profile_name))
     is_single_ver = bool(dirs.get("single_version_only")) and (
         bool(dirs.get("isolate_versions"))
-        or str((base_dir / "versions").resolve()) == str(runtime_get_dir("versions", profile_name=profile_name).resolve())
+        or base_vers_resolved == prof_vers_resolved
     )
     is_iso_ver = bool(dirs.get("isolate_versions")) or (
-        str((base_dir / "versions").resolve()) == str(runtime_get_dir("versions", profile_name=profile_name).resolve())
+        base_vers_resolved == prof_vers_resolved
     )
     for key, label, category in dir_defs:
         resolved_p = runtime_get_dir(key, profile_name=profile_name)
-        resolved_str = str(resolved_p.resolve())
+        resolved_str = _resolve_str(resolved_p)
         cfg_val = str(dirs.get(key) or "")
         link_p = (base_dir / key) if key in LINKABLE_GAME_SUBFOLDERS else resolved_p
 
@@ -371,7 +385,7 @@ def inspect_profile_directory_links(profile_name: str) -> list[dict]:
                     is_sym = True
                 else:
                     is_junc = True
-                real_fs_target = str(link_p.resolve())
+                real_fs_target = _resolve_str(link_p)
             except Exception:
                 pass
         elif (link_p / ".fastmcl_link_target").is_file():

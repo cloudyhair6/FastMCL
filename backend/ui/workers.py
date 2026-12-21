@@ -11,13 +11,15 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QDialog, QLabel, QProgressBar, QTextEdit, QVBoxLayout
 from PyQt6.QtGui import QTextCursor
 
-import command_executor
-import download_assets
-import download_java
-import download_libraries
-import download_minecraft
-import download_mod_loaders
-import extract_source_code
+from config import LazyModule
+
+command_executor = LazyModule("command_executor")
+download_assets = LazyModule("download_assets")
+download_java = LazyModule("download_java")
+download_libraries = LazyModule("download_libraries")
+download_minecraft = LazyModule("download_minecraft")
+download_mod_loaders = LazyModule("download_mod_loaders")
+extract_source_code = LazyModule("extract_source_code")
 
 from backend.ui._compat import (
     collect_version_parent_ids,
@@ -468,6 +470,23 @@ class _ModLoaderBuildsWorker(QtCore.QThread):
 
 
 
+LOADER_DISPLAY_NAMES: Dict[str, str] = {
+    "none": "Vanilla",
+    "fabric": "Fabric",
+    "forge": "Forge",
+    "neoforge": "NeoForge",
+    "babric": "Babric",
+    "bta_babric": "BTA (Babric)",
+    "java_agent": "Java Agent",
+    "legacy_fabric": "Legacy Fabric",
+    "liteloader": "LiteLoader",
+    "risugami": "Risugami's ModLoader",
+    "nilloader": "NilLoader",
+    "ornithe": "Ornithe",
+    "quilt": "Quilt",
+    "rift": "Rift",
+}
+
 _DYNAMIC_LATEST_OPTIONS = [
     ("Latest Minecraft (Release)", "latest-release"),
     ("Latest Minecraft (Snapshot)", "latest-snapshot"),
@@ -566,7 +585,7 @@ def build_downloaded_version_combo_items(
 
     names = dict(loader_names or {})
     if not names:
-        names = {item["id"]: item["name"] for item in download_mod_loaders.list_mod_loaders()}
+        names = dict(LOADER_DISPLAY_NAMES)
     names["none"] = "Vanilla"
 
     avail = list(available_versions) if available_versions is not None else []

@@ -61,8 +61,6 @@ def _discover_worlds_in_dir(root: Path, max_depth: int = 2) -> list[Path]:
 
 
 def fetch_realms_options() -> list[dict]:
-    import requests
-
     realms = []
     try:
         u = _active_utils()
@@ -72,9 +70,10 @@ def fetch_realms_options() -> list[dict]:
             import accounts
             auth = accounts.get_auth_cache()
 
-        if auth and "mc_access_token" in auth and "mc_uuid" in auth:
-            token = auth["mc_access_token"]
-            mc_uuid = auth["mc_uuid"]
+        token = auth.get("mc_access_token") if isinstance(auth, dict) else None
+        mc_uuid = auth.get("mc_uuid") if isinstance(auth, dict) else None
+        if auth and token and token != "offline" and mc_uuid:
+            import requests
             username = auth.get("mc_username", "Player")
             cookies = {
                 "sid": f"token:{token}:{mc_uuid}",
@@ -106,6 +105,80 @@ def fetch_realms_options() -> list[dict]:
     return realms
 
 
+def _read_nbt_file(path: Path) -> dict:
+    """Parse a Mojang NBT binary file (uncompressed, gzip, or zlib) using stdlib only."""
+    import gzip
+    import io
+    import struct
+    import zlib
+
+    raw = Path(path).read_bytes()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    elif raw[:1] == b"\x78":
+        try:
+            raw = zlib.decompress(raw)
+        except zlib.error:
+            pass
+
+    stream = io.BytesIO(raw)
+
+    def _u8():
+        b = stream.read(1)
+        if len(b) < 1:
+            raise EOFError("Unexpected EOF reading NBT byte")
+        return b[0]
+
+    def _str():
+        (length,) = struct.unpack(">H", stream.read(2))
+        return stream.read(length).decode("utf-8", errors="replace")
+
+    _SIMPLE = {
+        1: struct.Struct(">b"),
+        2: struct.Struct(">h"),
+        3: struct.Struct(">i"),
+        4: struct.Struct(">q"),
+        5: struct.Struct(">f"),
+        6: struct.Struct(">d"),
+    }
+
+    def _payload(tag_id: int):
+        if tag_id in _SIMPLE:
+            st = _SIMPLE[tag_id]
+            return st.unpack(stream.read(st.size))[0]
+        if tag_id == 7:
+            (cnt,) = struct.unpack(">i", stream.read(4))
+            return stream.read(max(0, cnt))
+        if tag_id == 8:
+            return _str()
+        if tag_id == 9:
+            elem_id = _u8()
+            (cnt,) = struct.unpack(">i", stream.read(4))
+            return [_payload(elem_id) for _ in range(max(0, cnt))]
+        if tag_id == 10:
+            compound = {}
+            while True:
+                tid = _u8()
+                if tid == 0:
+                    return compound
+                name = _str()
+                compound[name] = _payload(tid)
+        if tag_id == 11:
+            (cnt,) = struct.unpack(">i", stream.read(4))
+            return list(struct.unpack(f">{max(0, cnt)}i", stream.read(4 * max(0, cnt))))
+        if tag_id == 12:
+            (cnt,) = struct.unpack(">i", stream.read(4))
+            return list(struct.unpack(f">{max(0, cnt)}q", stream.read(8 * max(0, cnt))))
+        raise ValueError(f"Unsupported NBT tag id: {tag_id}")
+
+    root_id = _u8()
+    if root_id == 0:
+        return {}
+    _str()
+    root = _payload(root_id)
+    return root if isinstance(root, dict) else {}
+
+
 def get_quick_play_options(minecraft_dir=None, include_realms: bool = True, profile_name: str = None) -> list[dict]:
     options = []
 
@@ -127,18 +200,18 @@ def get_quick_play_options(minecraft_dir=None, include_realms: bool = True, prof
     servers_dat = base_dir / "servers.dat"
     if servers_dat.exists():
         try:
-            import nbtlib
-            nbt_file = nbtlib.load(str(servers_dat))
-            if "servers" in nbt_file:
-                for server in nbt_file["servers"]:
-                    name = str(server.get("name", "Server"))
-                    ip = str(server.get("ip", ""))
-                    if ip:
-                        options.append({
-                            "type": "multiplayer",
-                            "id": ip,
-                            "display": f"Server: {name} ({ip})",
-                        })
+            nbt_file = _read_nbt_file(servers_dat)
+            for server in nbt_file.get("servers", []) or []:
+                if not isinstance(server, dict):
+                    continue
+                name = str(server.get("name", "Server"))
+                ip = str(server.get("ip", ""))
+                if ip:
+                    options.append({
+                        "type": "multiplayer",
+                        "id": ip,
+                        "display": f"Server: {name} ({ip})",
+                    })
         except Exception as e:
             print(f"Failed to parse servers.dat: {e}")
 

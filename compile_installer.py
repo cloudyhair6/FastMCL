@@ -13,6 +13,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from backend.compiler_common import (  # noqa: E402
     BuildMetadata,
+    build_with_pruned_spec,
     create_macos_zip,
     default_metadata_for,
     ensure_build_dependencies,
@@ -21,7 +22,6 @@ from backend.compiler_common import (  # noqa: E402
     prepare_icon,
     prepare_pyinstaller_work_dir,
     run_compiler_entrypoint,
-    run_subprocess_streaming,
     sign_artifact_if_requested,
     sync_version_in_sources,
 )
@@ -52,36 +52,26 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     use_onedir = meta.onedir or (sys.platform == "darwin")
-    cmd = [
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--noconfirm",
+    spec_args = [
         "--name",
         "FastMCL-Installer",
         "--onedir" if use_onedir else "--onefile",
         "--console" if meta.console else "--windowed",
-        "--distpath",
-        str(out_dir),
-        "--workpath",
-        str(pyi_work_dir),
         "--specpath",
         str(spec_dir),
         "--paths",
         str(ROOT_DIR),
     ]
-    if meta.clean:
-        cmd.append("--clean")
 
     icon_path = prepare_icon(spec_dir, target_kind="installer")
     if icon_path:
-        cmd.extend(["--icon", icon_path])
+        spec_args.extend(["--icon", icon_path])
 
     if sys.platform == "win32":
         ver_file = generate_windows_version_file(meta, spec_dir, "FastMCL-Installer.exe")
-        cmd.extend(["--version-file", str(ver_file)])
+        spec_args.extend(["--version-file", str(ver_file)])
     elif sys.platform == "darwin":
-        cmd.extend(["--osx-bundle-identifier", "com.cloudyhair6.fastmcl.installer"])
+        spec_args.extend(["--osx-bundle-identifier", "com.cloudyhair6.fastmcl.installer"])
 
     sep = os.pathsep
     data_entries = [
@@ -90,9 +80,9 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
     ]
     for src, dest in data_entries:
         if src.exists():
-            cmd.extend(["--add-data", f"{src}{sep}{dest}"])
+            spec_args.extend(["--add-data", f"{src}{sep}{dest}"])
 
-    cmd.extend(["--collect-data", "certifi"])
+    spec_args.extend(["--collect-data", "certifi"])
 
     for hi in (
         "certifi",
@@ -101,11 +91,8 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         "PyQt6.QtGui",
         "PyQt6.QtWidgets",
         "PyQt6.QtSvg",
-        "tkinter",
-        "tkinter.ttk",
-        "tkinter.messagebox",
     ):
-        cmd.extend(["--hidden-import", hi])
+        spec_args.extend(["--hidden-import", hi])
 
     for excl in (
         "compiler_common",
@@ -117,11 +104,18 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         "PyQt6.QtMultimedia",
         "PyQt6.QtQml",
         "PyQt6.QtQuick",
+        "PyQt6.QtPdf",
+        "PyQt6.QtPdfWidgets",
+        "PyQt6.QtNetwork",
+        "PyQt6.QtOpenGL",
+        "PyQt6.QtOpenGLWidgets",
         "PyQt5",
         "PySide6",
         "PySide2",
         "PyInstaller",
+        "tkinter",
         "numpy",
+        "scipy",
         "PyAudio",
         "capstone",
         "minecraft_launcher_lib",
@@ -132,13 +126,32 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         "backend.ui",
         "ui",
         "PIL",
+        "Pillow",
+        "pydoc",
+        "pydoc_data",
+        "unittest",
+        "doctest",
+        "_pyrepl",
+        "test",
+        "setuptools",
+        "pkg_resources",
+        "_distutils_hack",
     ):
-        cmd.extend(["--exclude-module", excl])
+        spec_args.extend(["--exclude-module", excl])
 
-    cmd.append(str(ROOT_DIR / "installer.py"))
+    spec_args.append(str(ROOT_DIR / "installer.py"))
 
     log(f"[*] Building FastMCL-Installer ({meta.version}, {'Pre-release' if meta.is_prerelease else 'Stable'})...")
-    run_subprocess_streaming(cmd, ROOT_DIR, log_cb=log_cb)
+    build_with_pruned_spec(
+        "installer",
+        spec_args,
+        out_dir=out_dir,
+        pyi_work_dir=pyi_work_dir,
+        spec_dir=spec_dir,
+        exe_name="FastMCL-Installer",
+        clean=meta.clean,
+        log_cb=log_cb,
+    )
 
     if sys.platform == "darwin":
         artifact = out_dir / "FastMCL-Installer.app"

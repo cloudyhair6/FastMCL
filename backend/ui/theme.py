@@ -48,44 +48,15 @@ def _safe_widget_delay(parent_obj, ms: int, fn):
 
 
 def _save_qimage_as_ico(img: QImage, ico_path: Path) -> Optional[Path]:
-    """Encode an unsmoothed multi-size .ico (via Pillow NEAREST) or 64x64 Qt FastTransformation .ico."""
+    """Encode a crisp multi-size .ico via pure-Qt FastTransformation/SmoothTransformation."""
     try:
+        from backend.config import encode_qimage_to_ico_bytes
+
+        ico_bytes = encode_qimage_to_ico_bytes(img)
+        if not ico_bytes:
+            return None
         ico_path.parent.mkdir(parents=True, exist_ok=True)
-        ba = QByteArray()
-        buf = QBuffer(ba)
-        buf.open(QIODevice.OpenModeFlag.WriteOnly)
-        img.save(buf, "PNG")
-        raw_png_bytes = bytes(ba)
-        try:
-            import io as _io
-            from PIL import Image as _PilImage
-
-            pil_src = _PilImage.open(_io.BytesIO(raw_png_bytes)).convert("RGBA")
-            w0, h0 = pil_src.size
-            resample = _PilImage.Resampling.NEAREST
-            if w0 > 128 or h0 > 128:
-                resample = _PilImage.Resampling.BICUBIC
-            frames = []
-            for sz in (256, 128, 64, 48, 32, 24, 16):
-                mode_sz = _PilImage.Resampling.NEAREST if sz >= max(w0, h0) or max(w0, h0) <= 64 else resample
-                frames.append(pil_src.resize((sz, sz), mode_sz))
-            frames[0].save(str(ico_path), format="ICO", append_images=frames[1:])
-            if ico_path.exists() and ico_path.stat().st_size > 0:
-                return ico_path
-        except Exception:
-            pass
-
-        scaled = img.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
-        ba2 = QByteArray()
-        buf2 = QBuffer(ba2)
-        buf2.open(QIODevice.OpenModeFlag.WriteOnly)
-        scaled.save(buf2, "PNG")
-        png_bytes = bytes(ba2)
-        w = scaled.width() if scaled.width() < 256 else 0
-        h = scaled.height() if scaled.height() < 256 else 0
-        header = struct.pack("<HHH", 0, 1, 1)
-        entry = struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32, len(png_bytes), 22)
-        ico_path.write_bytes(header + entry + png_bytes)
+        ico_path.write_bytes(ico_bytes)
         return ico_path
     except Exception:
         return None
@@ -275,8 +246,15 @@ def _get_themed_svg_path(light_rel: str, dark_rel: str, is_dark: Optional[bool] 
 
 
 
+_FASTMCL_ICON_CACHE = None
+
+
 def get_fastmcl_icon() -> QIcon:
     """Return the official FastMCL QIcon trying FastMCL-icon.png first (no smoothing), with .ico fallback."""
+    global _FASTMCL_ICON_CACHE
+    if _FASTMCL_ICON_CACHE is not None and not _FASTMCL_ICON_CACHE.isNull():
+        return QIcon(_FASTMCL_ICON_CACHE)
+
     icon = QIcon()
     png_candidates = [
         _root_dir / "images" / "icon" / "FastMCL-icon.png",
@@ -302,7 +280,9 @@ def get_fastmcl_icon() -> QIcon:
         fallback_ico = ensure_default_minecraft_ico()
         if fallback_ico and fallback_ico.exists():
             icon = QIcon(str(fallback_ico))
-    return icon
+    if not icon.isNull():
+        _FASTMCL_ICON_CACHE = icon
+    return QIcon(icon)
 
 
 
@@ -620,6 +600,10 @@ def apply_launcher_theme(mode: Optional[str] = None) -> bool:
     if app is None:
         return is_dark
 
+    theme_sig = (pref, bool(is_dark))
+    if app.property("_fastmcl_theme_sig") == theme_sig:
+        return is_dark
+
     if is_dark:
         app.setStyle("Fusion")
         app.setPalette(_build_dark_palette())
@@ -651,6 +635,11 @@ def apply_launcher_theme(mode: Optional[str] = None) -> bool:
                 hints.unsetColorScheme()
             else:
                 hints.setColorScheme(Qt.ColorScheme.Dark if is_dark else Qt.ColorScheme.Light)
+    except Exception:
+        pass
+
+    try:
+        app.setProperty("_fastmcl_theme_sig", theme_sig)
     except Exception:
         pass
 

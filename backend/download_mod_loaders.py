@@ -35,9 +35,8 @@ for _p in [str(_pkg_dir), str(_root_dir)]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import requests
-import requests.adapters
 import utils as _utils
+from config import LazyHttpSession
 from utils import (
     download_file,
     get_available_versions,
@@ -50,11 +49,7 @@ from utils import (
 USER_AGENT = "FastMCL/2.x ModLoaderIndexer"
 CACHE_TTL_SECONDS = 1800
 
-_session = requests.Session()
-_adapter = requests.adapters.HTTPAdapter(pool_connections=64, pool_maxsize=64)
-_session.mount("https://", _adapter)
-_session.mount("http://", _adapter)
-_session.headers.update({"User-Agent": USER_AGENT})
+_session = LazyHttpSession(pool_size=64, headers={"User-Agent": USER_AGENT})
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_INSTALLER_PROCS: Set[subprocess.Popen] = set()

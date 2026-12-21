@@ -358,16 +358,8 @@ def create_macos_shortcut(
                     elif src_icon.suffix.lower() in (".png", ".ico", ".svg"):
                         converted = False
                         if src_icon.suffix.lower() in (".png", ".ico"):
-                            try:
-                                from PIL import Image
-                                im = Image.open(src_icon).convert("RGBA")
-                                w0, h0 = im.size
-                                if max(w0, h0) <= 64:
-                                    im = im.resize((256, 256), Image.Resampling.NEAREST)
-                                im.save(resources_dir / "app.icns", format="ICNS")
-                                converted = (resources_dir / "app.icns").exists()
-                            except Exception:
-                                pass
+                            from config import write_crisp_icns_from_path
+                            converted = write_crisp_icns_from_path(src_icon, resources_dir / "app.icns") is not None
                         if not converted:
                             shutil.copy2(src_icon, resources_dir / f"app{src_icon.suffix.lower()}")
                 except Exception:
@@ -480,25 +472,12 @@ def main() -> int:
                 if not res_ico.exists():
                     continue
                 if os.name == "nt" and res_ico.suffix.lower() == ".png":
-                    try:
-                        from PIL import Image
-                        cache_ico = runtime_root_dir() / ".cache" / "icons" / "FastMCL.ico"
-                        cache_ico.parent.mkdir(parents=True, exist_ok=True)
-                        im = Image.open(res_ico).convert("RGBA")
-                        w0, h0 = im.size
-                        frames = [
-                            im.resize(
-                                (sz, sz),
-                                Image.Resampling.NEAREST if (sz >= min(w0, h0) or max(w0, h0) <= 64) else Image.Resampling.BICUBIC,
-                            )
-                            for sz in (256, 128, 64, 48, 32, 24, 16)
-                        ]
-                        frames[0].save(str(cache_ico), format="ICO", append_images=frames[1:])
-                        if cache_ico.exists():
-                            icon_p = str(cache_ico)
-                            break
-                    except Exception:
-                        pass
+                    from config import write_crisp_ico_from_path
+                    cache_ico = runtime_root_dir() / ".cache" / "icons" / "FastMCL.ico"
+                    built_ico = write_crisp_ico_from_path(res_ico, cache_ico)
+                    if built_ico is not None:
+                        icon_p = str(built_ico)
+                        break
                     continue
                 icon_p = str(res_ico)
                 break

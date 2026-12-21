@@ -38,7 +38,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-import download_mod_loaders
+from config import LazyModule
+
+download_mod_loaders = LazyModule("download_mod_loaders")
 
 from backend.ui._compat import (
     _root_dir,

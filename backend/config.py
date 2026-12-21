@@ -14,9 +14,11 @@ Can also be executed directly as a CLI tool:
 """
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
@@ -54,8 +56,78 @@ def get_resource_dir() -> Path:
 
 
 _cfg_cache: Optional[dict] = None
-_cfg_mtime: float = -1.0
+_cfg_mtime_sig: Optional[tuple[int, int]] = None
 _cfg_path_cached: Optional[Path] = None
+
+
+class LazyModule:
+    """Defer importing heavy modules until first attribute access while staying patch.object-safe."""
+
+    def __init__(self, module_name: str, fallback_pkg: str = "backend"):
+        object.__setattr__(self, "_module_name", module_name)
+        object.__setattr__(self, "_fallback_pkg", fallback_pkg)
+        object.__setattr__(self, "_mod", None)
+
+    def _load(self):
+        mod = object.__getattribute__(self, "_mod")
+        if mod is not None:
+            return mod
+        name = object.__getattribute__(self, "_module_name")
+        pkg = object.__getattribute__(self, "_fallback_pkg")
+        try:
+            mod = importlib.import_module(name)
+        except ImportError:
+            mod = importlib.import_module(f"{pkg}.{name}")
+        object.__setattr__(self, "_mod", mod)
+        return mod
+
+    def __getattr__(self, item: str):
+        return getattr(self._load(), item)
+
+    def __setattr__(self, item: str, value):
+        setattr(self._load(), item, value)
+
+    def __delattr__(self, item: str):
+        delattr(self._load(), item)
+
+    def __dir__(self):
+        return dir(self._load())
+
+
+class LazyHttpSession:
+    """Thread-safe requests.Session proxy that defers importing requests/urllib3 until first use."""
+
+    def __init__(self, pool_size: int = 64, headers: Optional[dict[str, str]] = None):
+        object.__setattr__(self, "_pool_size", int(pool_size))
+        object.__setattr__(self, "_init_headers", dict(headers or {}))
+        object.__setattr__(self, "_lock", threading.Lock())
+        object.__setattr__(self, "_session", None)
+
+    def _ensure(self):
+        sess = object.__getattribute__(self, "_session")
+        if sess is not None:
+            return sess
+        lock = object.__getattribute__(self, "_lock")
+        with lock:
+            sess = object.__getattribute__(self, "_session")
+            if sess is None:
+                import requests
+                import requests.adapters
+
+                pool_sz = object.__getattribute__(self, "_pool_size")
+                hdrs = object.__getattribute__(self, "_init_headers")
+                s = requests.Session()
+                adapter = requests.adapters.HTTPAdapter(pool_connections=pool_sz, pool_maxsize=pool_sz)
+                s.mount("https://", adapter)
+                s.mount("http://", adapter)
+                if hdrs:
+                    s.headers.update(hdrs)
+                object.__setattr__(self, "_session", s)
+                sess = s
+        return sess
+
+    def __getattr__(self, item: str):
+        return getattr(self._ensure(), item)
 
 
 def _active_utils():
@@ -216,50 +288,55 @@ def migrate_split_root_configs(root_dir: Optional[Path] = None) -> dict[str, boo
 
 
 def invalidate_cache() -> None:
-    global _cfg_cache, _cfg_mtime, _cfg_path_cached
+    global _cfg_cache, _cfg_mtime_sig, _cfg_path_cached
     _cfg_cache = None
-    _cfg_mtime = -1.0
+    _cfg_mtime_sig = None
     _cfg_path_cached = None
 
 
 def load_launcher_config(root_dir: Optional[Path] = None) -> dict[str, Any]:
-    """Load `launcher_config.json` with mtime caching and clean separation from updater/compiler blocks."""
-    global _cfg_cache, _cfg_mtime, _cfg_path_cached
+    """Load `launcher_config.json` with single-stat caching and clean separation from updater/compiler blocks."""
+    global _cfg_cache, _cfg_mtime_sig, _cfg_path_cached
     config_path = get_launcher_config_path(root_dir)
-    if config_path.exists():
-        try:
-            mtime = config_path.stat().st_mtime
-            if _cfg_cache is not None and _cfg_path_cached == config_path and mtime == _cfg_mtime:
-                return dict(_cfg_cache)
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                # Auto-separate legacy embedded blocks once if detected on real disk config
-                if "updater" in data or "compiler" in data or any(
-                    k in data for k in ("current_version", "selected_options", "install_dir")
-                ):
-                    migrate_split_root_configs(config_path.parent)
-                    data = json.loads(config_path.read_text(encoding="utf-8"))
-                    mtime = config_path.stat().st_mtime
-                _cfg_cache = data
-                _cfg_mtime = mtime
-                _cfg_path_cached = config_path
-                return dict(_cfg_cache)
-        except Exception:
-            pass
+    try:
+        st = config_path.stat()
+    except OSError:
+        return {}
+    sig = (st.st_mtime_ns, st.st_size)
+    if _cfg_cache is not None and _cfg_path_cached == config_path and sig == _cfg_mtime_sig:
+        return dict(_cfg_cache)
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            # Auto-separate legacy embedded blocks once if detected on real disk config
+            if "updater" in data or "compiler" in data or any(
+                k in data for k in ("current_version", "selected_options", "install_dir")
+            ):
+                migrate_split_root_configs(config_path.parent)
+                data = json.loads(config_path.read_text(encoding="utf-8"))
+                st = config_path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+            _cfg_cache = data
+            _cfg_mtime_sig = sig
+            _cfg_path_cached = config_path
+            return dict(_cfg_cache)
+    except Exception:
+        pass
     return {}
 
 
 def save_launcher_config(config: dict, root_dir: Optional[Path] = None) -> None:
     """Persist `launcher_config.json` atomically without writing unrelated updater/compiler keys."""
-    global _cfg_cache, _cfg_mtime, _cfg_path_cached
+    global _cfg_cache, _cfg_mtime_sig, _cfg_path_cached
     config_path = get_launcher_config_path(root_dir)
     clean = dict(config or {})
     clean.pop("updater", None)
     clean.pop("compiler", None)
     _write_json_atomic(config_path, clean)
     try:
+        st = config_path.stat()
         _cfg_cache = dict(clean)
-        _cfg_mtime = config_path.stat().st_mtime
+        _cfg_mtime_sig = (st.st_mtime_ns, st.st_size)
         _cfg_path_cached = config_path
     except Exception:
         invalidate_cache()
@@ -703,6 +780,159 @@ def mark_first_time_setup_done(done: bool = True) -> None:
     cfg = _load_cfg()
     cfg["first_time_setup_done"] = bool(done)
     _save_cfg(cfg)
+
+
+def _pad_qimage_square(img, Qt):
+    """Return an RGBA8888 square copy of `img` without distorting non-square artwork."""
+    from PyQt6.QtGui import QImage, QPainter
+
+    rgba = img.convertToFormat(QImage.Format.Format_RGBA8888)
+    w0, h0 = rgba.width(), rgba.height()
+    if w0 <= 0 or h0 <= 0:
+        return None
+    if w0 == h0:
+        return rgba
+    side = max(w0, h0)
+    canvas = QImage(side, side, QImage.Format.Format_RGBA8888)
+    canvas.fill(0)
+    painter = QPainter(canvas)
+    painter.drawImage((side - w0) // 2, (side - h0) // 2, rgba)
+    painter.end()
+    return canvas
+
+
+def encode_qimage_to_ico_bytes(img, sizes: tuple[int, ...] = (256, 128, 64, 48, 32, 24, 16)) -> Optional[bytes]:
+    """Encode a QImage into multi-size PNG-in-ICO bytes using nearest-neighbor for pixel art."""
+    import struct
+
+    try:
+        from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+
+        if img is None or img.isNull():
+            return None
+        square = _pad_qimage_square(img, Qt)
+        if square is None:
+            return None
+        side = square.width()
+        frames: list[tuple[int, bytes]] = []
+        for sz in sizes:
+            mode = (
+                Qt.TransformationMode.FastTransformation
+                if (sz >= side or side <= 64)
+                else Qt.TransformationMode.SmoothTransformation
+            )
+            scaled = square.scaled(sz, sz, Qt.AspectRatioMode.IgnoreAspectRatio, mode)
+            ba = QByteArray()
+            buf = QBuffer(ba)
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            if not scaled.save(buf, "PNG"):
+                continue
+            blob = bytes(ba)
+            if blob:
+                frames.append((sz, blob))
+        if not frames:
+            return None
+        header = struct.pack("<HHH", 0, 1, len(frames))
+        entries = bytearray()
+        body = bytearray()
+        offset = 6 + 16 * len(frames)
+        for sz, blob in frames:
+            dim = 0 if sz >= 256 else sz
+            entries.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(blob), offset))
+            body.extend(blob)
+            offset += len(blob)
+        return bytes(header + entries + body)
+    except Exception:
+        return None
+
+
+def write_crisp_ico_from_path(
+    src_path: Path,
+    dest_ico: Path,
+    sizes: tuple[int, ...] = (256, 128, 64, 48, 32, 24, 16),
+) -> Optional[Path]:
+    """Convert an image file into a crisp multi-size Windows .ico without requiring Pillow."""
+    try:
+        from PyQt6.QtGui import QImage
+
+        img = QImage(str(src_path))
+        ico_bytes = encode_qimage_to_ico_bytes(img, sizes=sizes)
+        if ico_bytes:
+            dest_ico.parent.mkdir(parents=True, exist_ok=True)
+            dest_ico.write_bytes(ico_bytes)
+            if dest_ico.exists() and dest_ico.stat().st_size > 0:
+                return dest_ico
+    except Exception:
+        pass
+    try:
+        from PIL import Image
+
+        src = Image.open(src_path).convert("RGBA")
+        w0, h0 = src.size
+        frames = [
+            src.resize(
+                (sz, sz),
+                Image.Resampling.NEAREST if (sz >= min(w0, h0) or max(w0, h0) <= 64) else Image.Resampling.BICUBIC,
+            )
+            for sz in sizes
+        ]
+        dest_ico.parent.mkdir(parents=True, exist_ok=True)
+        frames[0].save(str(dest_ico), format="ICO", append_images=frames[1:])
+        if dest_ico.exists() and dest_ico.stat().st_size > 0:
+            return dest_ico
+    except Exception:
+        pass
+    return None
+
+
+def write_crisp_icns_from_path(src_path: Path, dest_icns: Path) -> Optional[Path]:
+    """Convert an image file into an Apple .icns (PNG chunks ic07/ic08) without requiring Pillow."""
+    import struct
+
+    try:
+        from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+        from PyQt6.QtGui import QImage
+
+        img = QImage(str(src_path))
+        if not img.isNull():
+            square = _pad_qimage_square(img, Qt)
+            if square is not None:
+                side = square.width()
+                chunks = bytearray()
+                for chunk_type, sz in ((b"ic07", 128), (b"ic08", 256)):
+                    mode = (
+                        Qt.TransformationMode.FastTransformation
+                        if (sz >= side or side <= 64)
+                        else Qt.TransformationMode.SmoothTransformation
+                    )
+                    scaled = square.scaled(sz, sz, Qt.AspectRatioMode.IgnoreAspectRatio, mode)
+                    ba = QByteArray()
+                    buf = QBuffer(ba)
+                    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                    if scaled.save(buf, "PNG"):
+                        png_bytes = bytes(ba)
+                        chunks.extend(chunk_type + struct.pack(">I", 8 + len(png_bytes)) + png_bytes)
+                if chunks:
+                    dest_icns.parent.mkdir(parents=True, exist_ok=True)
+                    dest_icns.write_bytes(b"icns" + struct.pack(">I", 8 + len(chunks)) + bytes(chunks))
+                    if dest_icns.exists() and dest_icns.stat().st_size > 0:
+                        return dest_icns
+    except Exception:
+        pass
+    try:
+        from PIL import Image
+
+        im = Image.open(src_path).convert("RGBA")
+        w0, h0 = im.size
+        if max(w0, h0) <= 64:
+            im = im.resize((256, 256), Image.Resampling.NEAREST)
+        dest_icns.parent.mkdir(parents=True, exist_ok=True)
+        im.save(dest_icns, format="ICNS")
+        if dest_icns.exists() and dest_icns.stat().st_size > 0:
+            return dest_icns
+    except Exception:
+        pass
+    return None
 
 
 def main() -> int:

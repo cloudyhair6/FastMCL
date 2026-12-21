@@ -23,8 +23,6 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PyQt6.QtWebEngineCore import QWebEnginePage
-from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 from backend.ui._compat import (
     bridge_call,
@@ -45,7 +43,7 @@ from backend.ui.theme import (
     load_personalisation_options as _theme_load_personalisation_options,
     save_personalisation_options as _theme_save_personalisation_options,
 )
-from backend.ui.widgets import CustomWebPage, LocatorBarWidget, _configure_skin_webview
+from backend.ui.widgets import LocatorBarWidget, _configure_skin_webview
 
 
 def get_animation_js(anim_type):
@@ -190,6 +188,7 @@ class ChangeSkinDialog(QDialog):
             self.preview_cape_path = "preview_cape.png"
             
         # Background: 3D preview overlaying the whole window
+        from PyQt6.QtWebEngineWidgets import QWebEngineView
         self.web_view = QWebEngineView(self)
         self.web_view.setGeometry(0, 0, 350, 520)
         _configure_skin_webview(self.web_view)
@@ -634,6 +633,7 @@ class ProfileBannerWidget(QWidget):
         self._textures = textures
 
         # 2. Left: 3D Skin Renderer and Change Skin button
+        from PyQt6.QtWebEngineWidgets import QWebEngineView
         self.left_widget = QWidget()
         left_layout = QVBoxLayout(self.left_widget)
         left_layout.setContentsMargins(0, 0, 0, 0)
@@ -1030,6 +1030,7 @@ class ProfileBannerWidget(QWidget):
             except Exception:
                 pass
             try:
+                from PyQt6.QtWebEngineCore import QWebEnginePage
                 if page and hasattr(QWebEnginePage, "LifecycleState") and hasattr(page, "setLifecycleState"):
                     page.setLifecycleState(QWebEnginePage.LifecycleState.Discarded)
                     if page.lifecycleState() != QWebEnginePage.LifecycleState.Discarded:
@@ -1077,6 +1078,7 @@ class ProfileBannerWidget(QWidget):
                 page = self.web_view.page()
                 if page and hasattr(page, "setVisible"):
                     page.setVisible(show_skin)
+                from PyQt6.QtWebEngineCore import QWebEnginePage
                 if page and hasattr(QWebEnginePage, "LifecycleState") and hasattr(page, "setLifecycleState"):
                     page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
             except Exception:
