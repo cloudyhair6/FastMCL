@@ -1,0 +1,22 @@
+@echo off
+cd /d "%~dp0"
+set "PY_CMD="
+where py >nul 2>&1 && (
+    py -3 -c "import sys" >nul 2>&1 && set "PY_CMD=py -3"
+)
+if not defined PY_CMD (
+    where python >nul 2>&1 && (
+        python -c "import sys; raise SystemExit(0 if sys.version_info[0]>=3 else 1)" >nul 2>&1 && set "PY_CMD=python"
+    )
+)
+if not defined PY_CMD (
+    echo [Error] Python 3 was not found on this computer.
+    echo Install Python 3 from https://www.python.org/downloads/ or use the Compiled build ^(FastMCL.exe^).
+    pause
+    exit /b 1
+)
+%PY_CMD% -m pip install --upgrade certifi --quiet 2>nul
+%PY_CMD% -m pip install --prefer-binary -r backend\requirements.txt
+%PY_CMD% launcher.py
+echo The script will exit after you continue.
+pause

@@ -1,0 +1,159 @@
+{
+    "Minecraft Launcher for PC": {
+        "source": {
+            "win": {
+                "Download From": "source",
+                "Files": [
+                    "setup-start.bat",
+                    "launcher.py",
+                    "backend/requirements.txt",
+                    "backend/",
+                    "images/"
+                ],
+                "Update Ignore Files": [
+                    ".cache/",
+                    "__pycache__/",
+                    "build/",
+                    "dist/",
+                    "minecraft_downloads/",
+                    "launcher_config.json",
+                    "updater_config.json",
+                    "compiler_config.json"
+                ],
+                "Message": "Run the setup-start.bat file first, it will tell you what to do next!"
+            },
+            "macos": {
+                "Download From": "source",
+                "Files": [
+                    "setup-start.command",
+                    "setup-start.sh",
+                    "launcher.py",
+                    "backend/requirements.txt",
+                    "backend/",
+                    "images/"
+                ],
+                "Update Ignore Files": [
+                    ".cache/",
+                    "__pycache__/",
+                    "build/",
+                    "dist/",
+                    "minecraft_downloads/",
+                    "launcher_config.json",
+                    "updater_config.json",
+                    "compiler_config.json"
+                ],
+                "Message": "Run the setup-start.command file first, it will tell you what to do next!"
+            },
+            "other": {
+                "Download From": "source",
+                "Files": [
+                    "setup-start.bat",
+                    "setup-start.command",
+                    "setup-start.sh",
+                    "launcher.py",
+                    "backend/requirements.txt",
+                    "backend/",
+                    "images/"
+                ],
+                "Update Ignore Files": [
+                    ".cache/",
+                    "__pycache__/",
+                    "build/",
+                    "dist/",
+                    "minecraft_downloads/",
+                    "launcher_config.json",
+                    "updater_config.json",
+                    "compiler_config.json"
+                ],
+                "Message": "Run either the setup-start.sh or setup-start.command (optimised for macos) or run the setup-start.bat (optimised for windows)!"
+            }
+        },
+        "compiled": {
+            "win": {
+                "Download From": "releases",
+                "Files": [
+                    "FastMCL.exe"
+                ],
+                "Update Ignore Files": [
+                    ".cache/",
+                    "__pycache__/",
+                    "build/",
+                    "dist/",
+                    "minecraft_downloads/",
+                    "launcher_config.json",
+                    "updater_config.json",
+                    "compiler_config.json"
+                ],
+                "Message": "Run the FastMCL.exe file first, it will tell you what to do next!"
+            },
+            "macos": {
+                "Download From": "releases",
+                "Files": [
+                    "FastMCL.app"
+                ],
+                "Update Ignore Files": [
+                    ".cache/",
+                    "__pycache__/",
+                    "build/",
+                    "dist/",
+                    "minecraft_downloads/",
+                    "launcher_config.json",
+                    "updater_config.json",
+                    "compiler_config.json"
+                ],
+                "Message": "Run the FastMCL.app file first, it will tell you what to do next!"
+            },
+            "other": {
+                "Download From": "source",
+                "Files": [
+                    "setup-start.bat",
+                    "setup-start.command",
+                    "setup-start.sh",
+                    "launcher.py",
+                    "backend/requirements.txt",
+                    "backend/",
+                    "images/"
+                ],
+                "Update Ignore Files": [
+                    ".cache/",
+                    "__pycache__/",
+                    "build/",
+                    "dist/",
+                    "minecraft_downloads/",
+                    "launcher_config.json",
+                    "updater_config.json",
+                    "compiler_config.json"
+                ],
+                "Message": "Run either the setup-start.sh or FastMCL.app (optimised for macos) or run the FastMCL.exe (optimised for windows)!"
+            }
+        }
+    },
+    "Old Ignore versions": [
+        "v3.2-pre01",
+        "v3.1",
+        "v3.1-pre03",
+        "v3.1-pre01",
+        "v3.0",
+        "v2.9",
+        "v2.8",
+        "v2.7",
+        "v2.6",
+        "v2.5",
+        "v2.4",
+        "v2.3",
+        "v2.2",
+        "v2.1",
+        "v2.0",
+        "v1.9",
+        "v1.8",
+        "v1.7",
+        "v1.6",
+        "v1.5",
+        "v1.4",
+        "v1.3",
+        "v1.2",
+        "v1.1",
+        "v1.0"
+    ],
+    "Default Channel": "stable"
+}
