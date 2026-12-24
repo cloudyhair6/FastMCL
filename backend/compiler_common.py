@@ -2,6 +2,8 @@
 Shared compiler utilities, Windows PE version-resource generator, source version updater,
 Authenticode signer, and PyQt6/Tkinter GUI for compile_launcher.py and compile_installer.py.
 """
+from __future__ import annotations
+
 import argparse
 import os
 import re
@@ -50,6 +52,9 @@ class BuildMetadata:
     cert_thumbprint: str = ""
     timestamp_url: str = "http://timestamp.digicert.com"
     codesign_identity: str = ""
+    target_win7: bool = (sys.platform == "win32" and sys.version_info < (3, 9))
+    target_win11: bool = (sys.platform == "win32" and sys.version_info >= (3, 9))
+    target_macos: bool = (sys.platform == "darwin")
 
 
 COMPILER_CONFIG_PATH = ROOT_DIR / "compiler_config.json"
@@ -293,6 +298,9 @@ def save_compiler_settings(meta: BuildMetadata, config_path: Path | None = None)
         "cert_thumbprint": meta.cert_thumbprint,
         "timestamp_url": meta.timestamp_url,
         "codesign_identity": meta.codesign_identity,
+        "target_win11": bool(meta.target_win11),
+        "target_win7": bool(meta.target_win7),
+        "target_macos": bool(meta.target_macos),
     }
     data["compiler"] = compiler_node
 
@@ -385,6 +393,9 @@ def default_metadata_for(
         "clean",
         "console",
         "install_reqs",
+        "target_win11",
+        "target_win7",
+        "target_macos",
     ):
         if bool_key in saved:
             setattr(meta, bool_key, bool(saved[bool_key]))
@@ -400,12 +411,83 @@ def default_metadata_for(
     return meta
 
 
-def ensure_build_dependencies(force_install: bool = False, log_cb=None):
+def find_win7_python() -> str | None:
+    """Locate a Python 3.8 (<= 3.8.x) interpreter capable of building Windows 7 binaries."""
+    if sys.platform != "win32":
+        return None
+    if sys.version_info[:2] == (3, 8):
+        return sys.executable
+
+    candidates: list[str] = []
+    env_py = (os.environ.get("FASTMCL_WIN7_PYTHON") or "").strip().strip('"')
+    if env_py:
+        candidates.append(env_py)
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidates.append(str(Path(local_app) / "Programs" / "Python" / "Python38-Win7" / "python.exe"))
+        candidates.append(str(Path(local_app) / "Programs" / "Python" / "Python38" / "python.exe"))
+        candidates.append(str(Path(local_app) / "Programs" / "Python" / "Python38-32" / "python.exe"))
+    for root_dir in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", ""), "C:\\"):
+        if root_dir:
+            candidates.append(str(Path(root_dir) / "Python38" / "python.exe"))
+            candidates.append(str(Path(root_dir) / "Python38-Win7" / "python.exe"))
+
+    py_launcher = shutil.which("py")
+    if py_launcher:
+        try:
+            probe = subprocess.run(
+                [py_launcher, "-3.8", "-c", "import sys; print(sys.executable)"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                candidates.append(probe.stdout.strip())
+        except Exception:
+            pass
+
+    seen = set()
+    for cand in candidates:
+        norm = os.path.normcase(os.path.abspath(cand))
+        if norm in seen or not os.path.isfile(cand):
+            continue
+        seen.add(norm)
+        try:
+            chk = subprocess.run(
+                [cand, "-c", "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 8) else 1)"],
+                capture_output=True,
+                timeout=3,
+            )
+            if chk.returncode == 0:
+                return cand
+        except Exception:
+            pass
+    return None
+
+
+def resolve_build_python(meta: BuildMetadata) -> str:
+    """Return the Python interpreter to invoke PyInstaller with for this target metadata."""
+    if not getattr(meta, "target_win7", False):
+        return sys.executable
+    if sys.version_info[:2] == (3, 8):
+        return sys.executable
+    win7_py = find_win7_python()
+    if win7_py:
+        return win7_py
+    raise RuntimeError(
+        "Windows 7 builds require Python 3.8 + PyQt5 (not found).\n"
+        "Install Python 3.8.10 to %LOCALAPPDATA%\\Programs\\Python\\Python38-Win7 (or set FASTMCL_WIN7_PYTHON) "
+        "and install backend/requirements.txt under it."
+    )
+
+
+def ensure_build_dependencies(force_install: bool = False, log_cb=None, python_exe: str | None = None):
     """Ensure PyInstaller (and backend/requirements.txt if missing) are installed."""
+    py = python_exe or sys.executable
     need_install = force_install
     if not need_install:
         res = subprocess.run(
-            [sys.executable, "-m", "PyInstaller", "--version"],
+            [py, "-m", "PyInstaller", "--version"],
             capture_output=True,
             text=True,
         )
@@ -415,11 +497,11 @@ def ensure_build_dependencies(force_install: bool = False, log_cb=None):
     if need_install:
         req_file = BACKEND_DIR / "requirements.txt"
         if log_cb:
-            log_cb(f"[*] Installing dependencies from {req_file}...")
+            log_cb(f"[*] Installing dependencies from {req_file} using {py}...")
         else:
-            print(f"[*] Installing dependencies from {req_file}...", flush=True)
+            print(f"[*] Installing dependencies from {req_file} using {py}...", flush=True)
         subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--prefer-binary", "-r", str(req_file)],
+            [py, "-m", "pip", "install", "--prefer-binary", "-r", str(req_file)],
             check=True,
         )
 
@@ -753,7 +835,9 @@ def _fastmcl_keep_toc_entry(entry, target_kind):
         if unused_dir in dest:
             return False
 
-    if os.name == "nt" and "/plugins/platforms/" in dest and base in ("qminimal.dll", "qoffscreen.dll"):
+    if os.name == "nt" and "/plugins/platforms/" in dest and base in ("qminimal.dll", "qoffscreen.dll", "qwebgl.dll"):
+        return False
+    if os.name == "nt" and "/plugins/platformthemes/" in dest and base == "qxdgdesktopportal.dll":
         return False
 
     if "/plugins/imageformats/" in dest:
@@ -765,7 +849,13 @@ def _fastmcl_keep_toc_entry(entry, target_kind):
         return False
 
     if target_kind == "installer":
-        if ("/qt6/bin/qt6" in dest or base.startswith("qt6")) and not base.startswith(("qt6core", "qt6gui", "qt6widgets", "qt6svg")):
+        if (
+            any(p in dest for p in ("/qt6/bin/qt6", "/qt5/bin/qt5"))
+            or base.startswith(("qt6", "qt5"))
+        ) and not base.startswith((
+            "qt6core", "qt6gui", "qt6widgets", "qt6svg",
+            "qt5core", "qt5gui", "qt5widgets", "qt5svg",
+        )):
             return False
         if "/qml/" in dest:
             return False
@@ -774,9 +864,14 @@ def _fastmcl_keep_toc_entry(entry, target_kind):
             "qt6pdf", "qt6quick3d", "qt6shadertools", "qt6multimedia", "qt6spatialaudio",
             "qt6remoteobjects", "qt6quickcontrols2", "qt6quickdialogs2", "qt6quicktemplates2",
             "qt6quickeffects", "qt6quickshapes", "qt6quickparticles", "qt6quicklayouts",
-            "qt6quicktimeline", "qt6quickvectorimage", "qt6sensors", "qt6serialport", "qt6sql",
+            "qt6quicktimeline", "qt6quickvectorimage", "qt6quicktest", "qt6sensors", "qt6serialport", "qt6sql",
             "qt6test", "qt6texttospeech", "qt6websockets", "qt6statemachine", "qt6designer",
             "qt6help", "qt6nfc", "qt6bluetooth", "qt6qmlcompiler",
+            "qt5pdf", "qt5quick3d", "qt5shadertools", "qt5multimedia", "qt5spatialaudio",
+            "qt5remoteobjects", "qt5quickcontrols2", "qt5quickdialogs2", "qt5quicktemplates2",
+            "qt5quickparticles", "qt5quicktest", "qt5sensors", "qt5serialport", "qt5sql", "qt5test",
+            "qt5texttospeech", "qt5websockets", "qt5statemachine", "qt5designer", "qt5help",
+            "qt5nfc", "qt5bluetooth", "qt5qmlcompiler",
         )
         if base.startswith(unused_qt_prefixes):
             return False
@@ -796,9 +891,11 @@ def build_with_pruned_spec(
     exe_name: str,
     clean: bool = True,
     log_cb=None,
+    python_exe: str | None = None,
 ) -> Path:
     """Generate a PyInstaller .spec, prune unused Qt debug/locale/plugin bloat, and build the binary."""
-    makespec_cmd = [sys.executable, "-m", "PyInstaller.utils.cliutils.makespec", *spec_args]
+    py = python_exe or sys.executable
+    makespec_cmd = [py, "-m", "PyInstaller.utils.cliutils.makespec", *spec_args]
     run_subprocess_streaming(makespec_cmd, ROOT_DIR, log_cb=log_cb)
 
     spec_file = spec_dir / f"{exe_name}.spec"
@@ -822,7 +919,7 @@ def build_with_pruned_spec(
     spec_file.write_text(spec_src, encoding="utf-8")
 
     build_cmd = [
-        sys.executable,
+        py,
         "-m",
         "PyInstaller",
         "--noconfirm",
@@ -865,6 +962,38 @@ def build_arg_parser(target_kind: str, description: str) -> argparse.ArgumentPar
     p.add_argument("--cert-thumbprint", type=str, default=defaults.cert_thumbprint, help="Optional SHA-1 certificate thumbprint in Windows Cert:\\CurrentUser\\My")
     p.add_argument("--timestamp-url", type=str, default=defaults.timestamp_url, help="RFC3161 timestamp server URL")
     p.add_argument("--codesign-identity", type=str, default=defaults.codesign_identity, help="Optional macOS codesign identity")
+    p.add_argument(
+        "--target-win11",
+        "--win11",
+        "--win10",
+        dest="target_win11",
+        action="store_true",
+        default=None,
+        help="Build Windows 10/11 executable (.exe)",
+    )
+    p.add_argument(
+        "--target-win7",
+        "--win7",
+        dest="target_win7",
+        action="store_true",
+        default=None,
+        help="Build Windows 7+ compatible binary using Python 3.8 + PyQt5 (*-Win7.exe)",
+    )
+    p.add_argument(
+        "--all-win",
+        dest="all_win",
+        action="store_true",
+        default=False,
+        help="Build both Windows 10/11 (.exe) and Windows 7+ (*-Win7.exe)",
+    )
+    p.add_argument(
+        "--target-macos",
+        "--macos",
+        dest="target_macos",
+        action="store_true",
+        default=None,
+        help="Build macOS .app bundle (must be run on macOS)",
+    )
     p.add_argument("--save-settings", action="store_true", help="Save executable properties & CLI build options for future compiles")
     return p
 
@@ -880,6 +1009,22 @@ def metadata_from_args(args: argparse.Namespace, target_kind: str) -> BuildMetad
         is_pre = looks_like_prerelease(ver_clean)
     else:
         is_pre = defaults.is_prerelease
+
+    if getattr(args, "all_win", False):
+        t_win11 = sys.platform == "win32"
+        t_win7 = sys.platform == "win32"
+    elif args.target_win11 is not None or args.target_win7 is not None:
+        t_win11 = bool(args.target_win11)
+        t_win7 = bool(args.target_win7)
+    elif getattr(args, "no_gui", False):
+        t_win11 = (sys.platform == "win32" and sys.version_info >= (3, 9))
+        t_win7 = (sys.platform == "win32" and sys.version_info < (3, 9))
+    else:
+        t_win11 = defaults.target_win11
+        t_win7 = defaults.target_win7
+
+    t_macos = defaults.target_macos if args.target_macos is None else bool(args.target_macos)
+
     return BuildMetadata(
         target_kind=target_kind,
         version=ver_clean,
@@ -901,7 +1046,44 @@ def metadata_from_args(args: argparse.Namespace, target_kind: str) -> BuildMetad
         cert_thumbprint=args.cert_thumbprint,
         timestamp_url=args.timestamp_url,
         codesign_identity=args.codesign_identity,
+        target_win7=t_win7,
+        target_win11=t_win11,
+        target_macos=t_macos,
     )
+
+
+def build_selected_targets(meta: BuildMetadata, build_fn, log_cb=None) -> list[Path]:
+    """Compile all target platforms selected in `meta` and return their output artifact paths."""
+    from dataclasses import replace
+
+    artifacts: list[Path] = []
+    if sys.platform == "win32":
+        targets: list[tuple[str, bool]] = []
+        if getattr(meta, "target_win11", False):
+            targets.append(("Windows 10/11", False))
+        if getattr(meta, "target_win7", False):
+            targets.append(("Windows 7+", True))
+        if not targets:
+            raise ValueError("Select at least one Windows build target (Windows 10/11 or Windows 7+).")
+
+        for idx, (label, is_win7) in enumerate(targets):
+            if log_cb and len(targets) > 1:
+                log_cb(f"\n=== [{idx + 1}/{len(targets)}] Compiling target: {label} ===")
+            sub_meta = replace(
+                meta,
+                target_win7=is_win7,
+                target_win11=(not is_win7),
+                target_macos=False,
+                update_source_version=(meta.update_source_version if idx == 0 else False),
+                sync_default_channel=(meta.sync_default_channel if idx == 0 else False),
+            )
+            artifacts.append(build_fn(sub_meta, log_cb=log_cb))
+        return artifacts
+
+    if sys.platform == "darwin" and not getattr(meta, "target_macos", True):
+        raise ValueError("Select the macOS target to compile on macOS.")
+    artifacts.append(build_fn(meta, log_cb=log_cb))
+    return artifacts
 
 
 def run_compiler_entrypoint(target_kind: str, description: str, build_fn, argv: list[str] | None = None):
@@ -916,17 +1098,31 @@ def run_compiler_entrypoint(target_kind: str, description: str, build_fn, argv: 
     if open_gui and not args.no_gui:
         run_compiler_gui(meta, build_fn)
         return
-    build_fn(meta)
+    build_selected_targets(meta, build_fn)
 
 
 def run_compiler_gui(initial_meta: BuildMetadata, build_fn):
-    """Launch PyQt6 GUI (with Tkinter fallback) for configuring metadata, updating version, signing, and compiling."""
-    try:
-        from PyQt6 import QtCore, QtGui, QtWidgets
-        _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta, build_fn)
-        return
-    except ImportError:
-        pass
+    """Launch PyQt6/PyQt5 GUI (with Tkinter fallback) for configuring metadata, updating version, signing, and compiling."""
+    pref = (os.environ.get("FASTMCL_QT_API") or "").strip()
+    order = ("PyQt5", "PyQt6") if pref == "5" else (("PyQt6",) if pref == "6" else ("PyQt6", "PyQt5"))
+    for pkg in order:
+        try:
+            if pkg == "PyQt6":
+                from PyQt6 import QtCore, QtGui, QtWidgets
+            else:
+                from PyQt5 import QtCore, QtGui, QtWidgets
+                if QtWidgets.QApplication.instance() is None:
+                    for attr_name in ("AA_EnableHighDpiScaling", "AA_UseHighDpiPixmaps"):
+                        attr = getattr(QtCore.Qt, attr_name, None)
+                        if attr is not None:
+                            try:
+                                QtCore.QCoreApplication.setAttribute(attr, True)
+                            except Exception:
+                                pass
+            _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta, build_fn)
+            return
+        except ImportError:
+            continue
     _run_tk_compiler_gui(initial_meta, build_fn)
 
 
@@ -1080,6 +1276,40 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
     for w in (onedir_cb, clean_cb, console_cb, reqs_cb):
         flags_row.addWidget(w)
     bld_v.addLayout(flags_row)
+
+    targets_row = QtWidgets.QHBoxLayout()
+    targets_row.addWidget(QtWidgets.QLabel("Compile For:"))
+    is_win = sys.platform == "win32"
+    is_mac = sys.platform == "darwin"
+    has_win7_py = bool(find_win7_python()) if is_win else False
+    has_win11_py = is_win and (sys.version_info >= (3, 9))
+
+    win11_cb = QtWidgets.QCheckBox("Windows 10 / 11 (.exe)")
+    win11_cb.setChecked(bool(initial_meta.target_win11 and has_win11_py))
+    win11_cb.setEnabled(has_win11_py)
+    if not is_win:
+        win11_cb.setToolTip("Windows executables must be compiled on Windows.")
+    elif not has_win11_py:
+        win11_cb.setToolTip("Run the compiler with Python 3.9+ + PyQt6 to compile Windows 10/11 binaries.")
+
+    win7_cb = QtWidgets.QCheckBox("Windows 7 or above (-Win7.exe)")
+    win7_cb.setChecked(bool(initial_meta.target_win7 and has_win7_py))
+    win7_cb.setEnabled(has_win7_py)
+    if not is_win:
+        win7_cb.setToolTip("Windows executables must be compiled on Windows.")
+    elif not has_win7_py:
+        win7_cb.setToolTip("Install Python 3.8 + PyQt5 (e.g. %LOCALAPPDATA%\\Programs\\Python\\Python38-Win7) to compile Windows 7+ binaries.")
+
+    macos_cb = QtWidgets.QCheckBox("macOS (.app)")
+    macos_cb.setChecked(bool(initial_meta.target_macos and is_mac))
+    macos_cb.setEnabled(is_mac)
+    if not is_mac:
+        macos_cb.setToolTip("macOS .app bundles must be compiled on macOS.")
+
+    for w in (win11_cb, win7_cb, macos_cb):
+        targets_row.addWidget(w)
+    targets_row.addStretch(1)
+    bld_v.addLayout(targets_row)
     root_layout.addWidget(bld_box)
 
     # 4. Authenticode Code Signing Box
@@ -1172,6 +1402,9 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
             cert_thumbprint=thumb_edit.text().strip(),
             timestamp_url=ts_edit.text().strip() or "http://timestamp.digicert.com",
             codesign_identity=initial_meta.codesign_identity,
+            target_win7=win7_cb.isChecked(),
+            target_win11=win11_cb.isChecked(),
+            target_macos=macos_cb.isChecked(),
         )
 
     def _apply_meta_to_form(m: BuildMetadata):
@@ -1192,6 +1425,9 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
         clean_cb.setChecked(m.clean)
         console_cb.setChecked(m.console)
         reqs_cb.setChecked(m.install_reqs)
+        win11_cb.setChecked(bool(m.target_win11 and has_win11_py))
+        win7_cb.setChecked(bool(m.target_win7 and has_win7_py))
+        macos_cb.setChecked(bool(m.target_macos and is_mac))
         pfx_edit.setText(m.pfx_path)
         thumb_edit.setText(m.cert_thumbprint)
         ts_edit.setText(m.timestamp_url)
@@ -1245,13 +1481,23 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
 
         def run(self):
             try:
-                artifact = build_fn(self.meta, log_cb=self.log_sig.emit)
-                self.done_sig.emit(True, str(artifact))
+                artifacts = build_selected_targets(self.meta, build_fn, log_cb=self.log_sig.emit)
+                self.done_sig.emit(True, "\n".join(str(a) for a in artifacts))
             except Exception as e:
                 self.done_sig.emit(False, str(e))
 
     def _on_compile():
         meta = _collect_meta()
+        if sys.platform == "win32" and not (meta.target_win11 or meta.target_win7):
+            QtWidgets.QMessageBox.warning(
+                win,
+                "No Target Selected",
+                "Please select at least one target platform (Windows 10 / 11 or Windows 7 or above).",
+            )
+            return
+        if sys.platform == "darwin" and not meta.target_macos:
+            QtWidgets.QMessageBox.warning(win, "No Target Selected", "Please select macOS (.app) to compile.")
+            return
         save_compiler_settings(meta)
         log_view.clear()
         _append_log("[*] Saved executable properties & build settings for future compiles.")
@@ -1370,15 +1616,42 @@ def _run_tk_compiler_gui(initial_meta: BuildMetadata, build_fn):
         widget.grid(row=r_idx, column=1, sticky="ew", pady=2)
     frm.columnconfigure(1, weight=1)
 
+    is_win = sys.platform == "win32"
+    is_mac = sys.platform == "darwin"
+    win11_var = tk.BooleanVar(value=bool(initial_meta.target_win11 and is_win and sys.version_info >= (3, 9)))
+    win7_var = tk.BooleanVar(value=bool(initial_meta.target_win7 and is_win and find_win7_python()))
+    macos_var = tk.BooleanVar(value=bool(initial_meta.target_macos and is_mac))
     chk_frm = tk.Frame(frm)
     chk_frm.grid(row=len(rows), column=0, columnspan=2, sticky="ew", pady=4)
     tk.Checkbutton(chk_frm, text="Pre-release", variable=pre_var).pack(side=tk.LEFT)
     tk.Checkbutton(chk_frm, text="Update source version", variable=sync_src_var).pack(side=tk.LEFT, padx=8)
     tk.Checkbutton(chk_frm, text="Sync JSON Default Channel", variable=sync_ch_var).pack(side=tk.LEFT)
 
+    tgt_frm = tk.Frame(frm)
+    tgt_frm.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="ew", pady=2)
+    tk.Label(tgt_frm, text="Compile For:").pack(side=tk.LEFT)
+    tk.Checkbutton(
+        tgt_frm,
+        text="Windows 10/11",
+        variable=win11_var,
+        state=("normal" if (is_win and sys.version_info >= (3, 9)) else "disabled"),
+    ).pack(side=tk.LEFT, padx=6)
+    tk.Checkbutton(
+        tgt_frm,
+        text="Windows 7+",
+        variable=win7_var,
+        state=("normal" if (is_win and find_win7_python()) else "disabled"),
+    ).pack(side=tk.LEFT, padx=6)
+    tk.Checkbutton(
+        tgt_frm,
+        text="macOS (.app)",
+        variable=macos_var,
+        state=("normal" if is_mac else "disabled"),
+    ).pack(side=tk.LEFT, padx=6)
+
     log_box = scrolledtext.ScrolledText(frm, height=12)
-    log_box.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="nsew", pady=6)
-    frm.rowconfigure(len(rows) + 1, weight=1)
+    log_box.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="nsew", pady=6)
+    frm.rowconfigure(len(rows) + 2, weight=1)
 
     def _append(msg: str):
         root.after(0, lambda m=msg: (log_box.insert(tk.END, m + "\n"), log_box.see(tk.END)))
@@ -1407,6 +1680,9 @@ def _run_tk_compiler_gui(initial_meta: BuildMetadata, build_fn):
             cert_thumbprint=initial_meta.cert_thumbprint,
             timestamp_url=initial_meta.timestamp_url,
             codesign_identity=initial_meta.codesign_identity,
+            target_win7=win7_var.get(),
+            target_win11=win11_var.get(),
+            target_macos=macos_var.get(),
         )
 
     def _start():
@@ -1417,8 +1693,9 @@ def _run_tk_compiler_gui(initial_meta: BuildMetadata, build_fn):
 
         def _worker():
             try:
-                art = build_fn(meta, log_cb=_append)
-                root.after(0, lambda: (btn_compile.config(state="normal"), messagebox.showinfo("Done", f"Compiled:\n{art}")))
+                arts = build_selected_targets(meta, build_fn, log_cb=_append)
+                joined = "\n".join(str(a) for a in arts)
+                root.after(0, lambda: (btn_compile.config(state="normal"), messagebox.showinfo("Done", f"Compiled:\n{joined}")))
             except Exception as e:
                 err = str(e)
                 root.after(0, lambda m=err: (btn_compile.config(state="normal"), messagebox.showerror("Error", m)))
@@ -1434,5 +1711,5 @@ def _run_tk_compiler_gui(initial_meta: BuildMetadata, build_fn):
 
     root.protocol("WM_DELETE_WINDOW", _on_tk_close)
     btn_compile.config(command=_start)
-    btn_compile.grid(row=len(rows) + 2, column=0, columnspan=2, pady=6)
+    btn_compile.grid(row=len(rows) + 3, column=0, columnspan=2, pady=6)
     root.mainloop()

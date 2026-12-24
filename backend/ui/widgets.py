@@ -5,10 +5,15 @@ import json
 import os
 from typing import Optional
 
-from PyQt6 import QtCore
-from PyQt6.QtCore import QEvent, QObject, QRect, QTime, QTimer, Qt
-from PyQt6.QtGui import QColor, QCursor, QFont, QImage, QMouseEvent, QPainter, QPixmap, QTextCursor
-from PyQt6.QtWidgets import (
+from backend.ui._qt import Qt, QtCore, QtGui, QtWidgets, import_qt_webengine
+QEvent, QObject, QRect, QTime, QTimer = (
+    QtCore.QEvent, QtCore.QObject, QtCore.QRect, QtCore.QTime, QtCore.QTimer,
+)
+QColor, QCursor, QFont, QImage, QMouseEvent, QPainter, QPixmap, QTextCursor = (
+    QtGui.QColor, QtGui.QCursor, QtGui.QFont, QtGui.QImage, QtGui.QMouseEvent,
+    QtGui.QPainter, QtGui.QPixmap, QtGui.QTextCursor,
+)
+(
     QAbstractItemView,
     QApplication,
     QCheckBox,
@@ -22,6 +27,20 @@ from PyQt6.QtWidgets import (
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+) = (
+    QtWidgets.QAbstractItemView,
+    QtWidgets.QApplication,
+    QtWidgets.QCheckBox,
+    QtWidgets.QGroupBox,
+    QtWidgets.QHBoxLayout,
+    QtWidgets.QLabel,
+    QtWidgets.QMainWindow,
+    QtWidgets.QPushButton,
+    QtWidgets.QTextEdit,
+    QtWidgets.QTreeWidget,
+    QtWidgets.QTreeWidgetItem,
+    QtWidgets.QVBoxLayout,
+    QtWidgets.QWidget,
 )
 from backend.ui._compat import get_image_path
 from backend.ui.theme import _safe_widget_delay, get_theme_window_bg_hex
@@ -35,7 +54,8 @@ def _get_custom_web_page_cls():
     global _CUSTOM_WEB_PAGE_CLS
     if _CUSTOM_WEB_PAGE_CLS is not None:
         return _CUSTOM_WEB_PAGE_CLS
-    from PyQt6.QtWebEngineCore import QWebEnginePage
+    _web_core, _ = import_qt_webengine()
+    QWebEnginePage = _web_core.QWebEnginePage
 
     class CustomWebPage(QWebEnginePage):
         def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
@@ -66,7 +86,8 @@ def _append_plain_log_line(text_edit: QTextEdit, line: str):
 
 def _configure_skin_webview(web_view, bg_hex: Optional[str] = None):
     """Configure QWebEngineView with file:// texture access, WebGL, bounded RAM cache, and theme background."""
-    from PyQt6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings
+    _web_core, _ = import_qt_webengine()
+    QWebEngineProfile, QWebEngineSettings = _web_core.QWebEngineProfile, _web_core.QWebEngineSettings
 
     profile = web_view.page().profile() if web_view.page() else QWebEngineProfile.defaultProfile()
     try:

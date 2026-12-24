@@ -1,5 +1,7 @@
 """Shared utilities for Minecraft launcher scripts."""
 
+from __future__ import annotations
+
 import base64
 from contextlib import contextmanager
 import hashlib

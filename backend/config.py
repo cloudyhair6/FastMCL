@@ -782,9 +782,28 @@ def mark_first_time_setup_done(done: bool = True) -> None:
     _save_cfg(cfg)
 
 
+def _import_qt_image_helpers():
+    """Return ``(Qt, QBuffer, QByteArray, QIODevice, QImage, QPainter)`` using PyQt6 or PyQt5."""
+    pref = (os.environ.get("FASTMCL_QT_API") or "").strip()
+    order = ("PyQt5", "PyQt6") if pref == "5" else (("PyQt6",) if pref == "6" else ("PyQt6", "PyQt5"))
+    last_exc = None
+    for pkg in order:
+        try:
+            if pkg == "PyQt6":
+                from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+                from PyQt6.QtGui import QImage, QPainter
+            else:
+                from PyQt5.QtCore import QBuffer, QByteArray, QIODevice, Qt
+                from PyQt5.QtGui import QImage, QPainter
+            return Qt, QBuffer, QByteArray, QIODevice, QImage, QPainter
+        except ImportError as exc:
+            last_exc = exc
+    raise ImportError(f"No Qt image backend available: {last_exc}")
+
+
 def _pad_qimage_square(img, Qt):
     """Return an RGBA8888 square copy of `img` without distorting non-square artwork."""
-    from PyQt6.QtGui import QImage, QPainter
+    _, _, _, _, QImage, QPainter = _import_qt_image_helpers()
 
     rgba = img.convertToFormat(QImage.Format.Format_RGBA8888)
     w0, h0 = rgba.width(), rgba.height()
@@ -806,7 +825,7 @@ def encode_qimage_to_ico_bytes(img, sizes: tuple[int, ...] = (256, 128, 64, 48, 
     import struct
 
     try:
-        from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+        Qt, QBuffer, QByteArray, QIODevice, _, _ = _import_qt_image_helpers()
 
         if img is None or img.isNull():
             return None
@@ -853,7 +872,7 @@ def write_crisp_ico_from_path(
 ) -> Optional[Path]:
     """Convert an image file into a crisp multi-size Windows .ico without requiring Pillow."""
     try:
-        from PyQt6.QtGui import QImage
+        _, _, _, _, QImage, _ = _import_qt_image_helpers()
 
         img = QImage(str(src_path))
         ico_bytes = encode_qimage_to_ico_bytes(img, sizes=sizes)
@@ -890,8 +909,7 @@ def write_crisp_icns_from_path(src_path: Path, dest_icns: Path) -> Optional[Path
     import struct
 
     try:
-        from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
-        from PyQt6.QtGui import QImage
+        Qt, QBuffer, QByteArray, QIODevice, QImage, _ = _import_qt_image_helpers()
 
         img = QImage(str(src_path))
         if not img.isNull():

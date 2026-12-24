@@ -3,6 +3,8 @@ Compile launcher.py together with backend modules, images, Windows/macOS version
 properties, and Python requirements into FastMCL (GUI by default when run with
 no arguments, or CLI with --no-gui / flags).
 """
+from __future__ import annotations
+
 import os
 import sys
 from pathlib import Path
@@ -21,6 +23,7 @@ from backend.compiler_common import (  # noqa: E402
     patch_macos_info_plist,
     prepare_icon,
     prepare_pyinstaller_work_dir,
+    resolve_build_python,
     run_compiler_entrypoint,
     sign_artifact_if_requested,
     sync_version_in_sources,
@@ -36,7 +39,9 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         else:
             print(msg, flush=True)
 
-    ensure_build_dependencies(force_install=meta.install_reqs, log_cb=log_cb)
+    target_win7 = bool(getattr(meta, "target_win7", False) and sys.platform == "win32")
+    build_py = resolve_build_python(meta)
+    ensure_build_dependencies(force_install=meta.install_reqs, log_cb=log_cb, python_exe=build_py)
 
     if meta.update_source_version or meta.sync_default_channel:
         ch_val = ("prerelease" if meta.is_prerelease else "stable") if meta.sync_default_channel else None
@@ -47,7 +52,11 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
             log_cb=log_cb,
         )
 
-    spec_dir, pyi_work_dir = prepare_pyinstaller_work_dir("launcher", clean=meta.clean)
+    exe_name = "FastMCL-Win7" if target_win7 else "FastMCL"
+    spec_dir, pyi_work_dir = prepare_pyinstaller_work_dir(
+        "launcher-win7" if target_win7 else "launcher",
+        clean=meta.clean,
+    )
     out_dir = Path(meta.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -63,21 +72,40 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         if p.is_file() and p.name != "__init__.py"
     ) if ui_dir.is_dir() else []
 
+    if target_win7:
+        qt_hidden = [
+            "PyQt5",
+            "PyQt5.QtCore",
+            "PyQt5.QtGui",
+            "PyQt5.QtWidgets",
+            "PyQt5.QtSvg",
+            "PyQt5.QtNetwork",
+            "PyQt5.QtWebChannel",
+            "PyQt5.QtWebEngineCore",
+            "PyQt5.QtWebEngineWidgets",
+            "PyQt5.QtPrintSupport",
+            "PyQt5.sip",
+        ]
+    else:
+        qt_hidden = [
+            "PyQt6",
+            "PyQt6.QtCore",
+            "PyQt6.QtGui",
+            "PyQt6.QtWidgets",
+            "PyQt6.QtSvg",
+            "PyQt6.QtSvgWidgets",
+            "PyQt6.QtOpenGLWidgets",
+            "PyQt6.QtNetwork",
+            "PyQt6.QtWebChannel",
+            "PyQt6.QtWebEngineCore",
+            "PyQt6.QtWebEngineWidgets",
+            "PyQt6.sip",
+        ]
+
     hidden_imports = [
         "backend",
         "backend.ui",
-        "PyQt6",
-        "PyQt6.QtCore",
-        "PyQt6.QtGui",
-        "PyQt6.QtWidgets",
-        "PyQt6.QtSvg",
-        "PyQt6.QtSvgWidgets",
-        "PyQt6.QtOpenGLWidgets",
-        "PyQt6.QtNetwork",
-        "PyQt6.QtWebChannel",
-        "PyQt6.QtWebEngineCore",
-        "PyQt6.QtWebEngineWidgets",
-        "PyQt6.sip",
+        *qt_hidden,
         "requests",
         "urllib3",
         "charset_normalizer",
@@ -100,7 +128,7 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
     use_onedir = meta.onedir or (sys.platform == "darwin")
     spec_args = [
         "--name",
-        "FastMCL",
+        exe_name,
         "--onedir" if use_onedir else "--onefile",
         "--console" if meta.console else "--windowed",
         "--specpath",
@@ -116,7 +144,7 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         spec_args.extend(["--icon", icon_path])
 
     if sys.platform == "win32":
-        ver_file = generate_windows_version_file(meta, spec_dir, "FastMCL.exe")
+        ver_file = generate_windows_version_file(meta, spec_dir, f"{exe_name}.exe")
         spec_args.extend(["--version-file", str(ver_file)])
     elif sys.platform == "darwin":
         spec_args.extend(["--osx-bundle-identifier", "com.cloudyhair6.fastmcl"])
@@ -135,16 +163,19 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         spec_args.extend(["--collect-data", pkg])
     for pkg in ("msal", "charset_normalizer"):
         spec_args.extend(["--collect-all", pkg])
-    if sys.platform == "win32":
+    if sys.platform == "win32" and not target_win7:
         spec_args.extend(["--collect-all", "pymsalruntime"])
 
     for hi in hidden_imports:
         spec_args.extend(["--hidden-import", hi])
 
-    for excl in (
+    qt_prefix = "PyQt5" if target_win7 else "PyQt6"
+    qt_other = "PyQt6" if target_win7 else "PyQt5"
+    exclusions = [
         "compiler_common",
         "backend.compiler_common",
-        "PyQt5",
+        qt_other,
+        *(["pymsalruntime"] if target_win7 else []),
         "PySide6",
         "PySide2",
         "tkinter",
@@ -166,69 +197,71 @@ def build_launcher(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         "setuptools",
         "pkg_resources",
         "_distutils_hack",
-        "PyQt6.QtPdf",
-        "PyQt6.QtPdfWidgets",
-        "PyQt6.QtMultimedia",
-        "PyQt6.QtMultimediaWidgets",
-        "PyQt6.QtQuick3D",
-        "PyQt6.QtShaderTools",
-        "PyQt6.QtSpatialAudio",
-        "PyQt6.QtRemoteObjects",
-        "PyQt6.QtBluetooth",
-        "PyQt6.QtNfc",
-        "PyQt6.QtSensors",
-        "PyQt6.QtSerialPort",
-        "PyQt6.QtSql",
-        "PyQt6.QtTest",
-        "PyQt6.QtDesigner",
-        "PyQt6.QtHelp",
-        "PyQt6.QtCharts",
-        "PyQt6.QtDataVisualization",
-        "PyQt6.Qt3DCore",
-        "PyQt6.Qt3DRender",
-        "PyQt6.Qt3DInput",
-        "PyQt6.Qt3DLogic",
-        "PyQt6.Qt3DExtras",
-        "PyQt6.Qt3DAnimation",
-        "PyQt6.QtStateMachine",
-        "PyQt6.QtTextToSpeech",
-        "PyQt6.QtWebSockets",
-        "PyQt6.QtXml",
-    ):
+        f"{qt_prefix}.QtPdf",
+        f"{qt_prefix}.QtPdfWidgets",
+        f"{qt_prefix}.QtMultimedia",
+        f"{qt_prefix}.QtMultimediaWidgets",
+        f"{qt_prefix}.QtQuick3D",
+        f"{qt_prefix}.QtShaderTools",
+        f"{qt_prefix}.QtSpatialAudio",
+        f"{qt_prefix}.QtRemoteObjects",
+        f"{qt_prefix}.QtBluetooth",
+        f"{qt_prefix}.QtNfc",
+        f"{qt_prefix}.QtSensors",
+        f"{qt_prefix}.QtSerialPort",
+        f"{qt_prefix}.QtSql",
+        f"{qt_prefix}.QtTest",
+        f"{qt_prefix}.QtDesigner",
+        f"{qt_prefix}.QtHelp",
+        f"{qt_prefix}.QtCharts",
+        f"{qt_prefix}.QtDataVisualization",
+        f"{qt_prefix}.Qt3DCore",
+        f"{qt_prefix}.Qt3DRender",
+        f"{qt_prefix}.Qt3DInput",
+        f"{qt_prefix}.Qt3DLogic",
+        f"{qt_prefix}.Qt3DExtras",
+        f"{qt_prefix}.Qt3DAnimation",
+        f"{qt_prefix}.QtStateMachine",
+        f"{qt_prefix}.QtTextToSpeech",
+        f"{qt_prefix}.QtWebSockets",
+        f"{qt_prefix}.QtXml",
+    ]
+    for excl in exclusions:
         spec_args.extend(["--exclude-module", excl])
 
     spec_args.append(str(ROOT_DIR / "launcher.py"))
 
-    log(f"[*] Building FastMCL ({meta.version}, {'Pre-release' if meta.is_prerelease else 'Stable'})...")
+    log(f"[*] Building {exe_name} ({meta.version}, {'Pre-release' if meta.is_prerelease else 'Stable'})...")
     build_with_pruned_spec(
         "launcher",
         spec_args,
         out_dir=out_dir,
         pyi_work_dir=pyi_work_dir,
         spec_dir=spec_dir,
-        exe_name="FastMCL",
+        exe_name=exe_name,
         clean=meta.clean,
         log_cb=log_cb,
+        python_exe=build_py,
     )
 
     if sys.platform == "darwin":
-        artifact = out_dir / "FastMCL.app"
+        artifact = out_dir / f"{exe_name}.app"
         if artifact.exists():
             patch_macos_info_plist(artifact, meta)
             sign_artifact_if_requested(artifact, meta, log_cb=log_cb)
-            zip_out = out_dir / "FastMCL.app.zip"
+            zip_out = out_dir / f"{exe_name}.app.zip"
             create_macos_zip(artifact, zip_out)
             log(f"[OK] Built macOS bundle: {artifact} (and zip: {zip_out})")
         return artifact
 
     if sys.platform == "win32":
-        artifact = (out_dir / "FastMCL" / "FastMCL.exe") if use_onedir else (out_dir / "FastMCL.exe")
+        artifact = (out_dir / exe_name / f"{exe_name}.exe") if use_onedir else (out_dir / f"{exe_name}.exe")
     else:
-        artifact = (out_dir / "FastMCL" / "FastMCL") if use_onedir else (out_dir / "FastMCL")
+        artifact = (out_dir / exe_name / exe_name) if use_onedir else (out_dir / exe_name)
 
     sign_artifact_if_requested(artifact, meta, log_cb=log_cb)
     size_mb = artifact.stat().st_size / (1024 * 1024) if artifact.is_file() else 0.0
-    log(f"[OK] Built FastMCL executable: {artifact} ({size_mb:.1f} MB)")
+    log(f"[OK] Built {exe_name} executable: {artifact} ({size_mb:.1f} MB)")
     return artifact
 
 

@@ -6,10 +6,11 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PyQt6 import QtCore
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QDialog, QLabel, QProgressBar, QTextEdit, QVBoxLayout
-from PyQt6.QtGui import QTextCursor
+from backend.ui._qt import Qt, QtCore, QtGui, QtWidgets
+QDialog, QLabel, QProgressBar, QTextEdit, QVBoxLayout = (
+    QtWidgets.QDialog, QtWidgets.QLabel, QtWidgets.QProgressBar, QtWidgets.QTextEdit, QtWidgets.QVBoxLayout,
+)
+QTextCursor = QtGui.QTextCursor
 
 from config import LazyModule
 

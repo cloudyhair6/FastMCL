@@ -12,6 +12,8 @@ Supported loaders:
 - Java Agent
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os

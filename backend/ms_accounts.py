@@ -26,6 +26,8 @@ Usage:
   python3 ms_accounts.py --json --profile default_account
 """
 
+from __future__ import annotations
+
 import argparse
 import base64
 import hashlib
@@ -385,6 +387,22 @@ def build_webauthn_js_hook(auto_fallback_ms: int = 0) -> str:
             }}
         }})();
     """
+
+
+def supports_windows_wam() -> bool:
+    """Return True only on Windows 10+ where WAM broker + pymsalruntime are supported."""
+    if sys.platform != "win32":
+        return False
+    try:
+        if sys.getwindowsversion().major < 10:
+            return False
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        return importlib.util.find_spec("pymsalruntime") is not None
+    except Exception:
+        return False
 
 
 def attach_webauthn_ux_handler(
@@ -785,20 +803,60 @@ def _open_system_browser(url: str) -> bool:
 
 
 def _open_qt_oauth_popup(auth_url: str, redirect_prefix: str = LIVE_DESKTOP_REDIRECT) -> str:
-    """Open a built-in Qt WebEngine popup window for direct Microsoft OAuth login."""
+    """Open a built-in Qt WebEngine popup window for direct Microsoft OAuth login (PyQt6 or PyQt5)."""
     try:
-        from PyQt6.QtCore import QEventLoop, QTimer, QUrl
-        from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineScript
-        from PyQt6.QtWebEngineWidgets import QWebEngineView
-        from PyQt6.QtWidgets import (
-            QApplication,
-            QHBoxLayout,
-            QLabel,
-            QMainWindow,
-            QPushButton,
-            QVBoxLayout,
-            QWidget,
-        )
+        _qt_pref = (os.environ.get("FASTMCL_QT_API") or "").strip()
+        _order = ("PyQt5", "PyQt6") if _qt_pref == "5" else (("PyQt6",) if _qt_pref == "6" else ("PyQt6", "PyQt5"))
+        _loaded = False
+        _last_exc = None
+        for _pkg in _order:
+            try:
+                if _pkg == "PyQt6":
+                    from PyQt6.QtCore import QEventLoop, QTimer, QUrl
+                    from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineScript
+                    from PyQt6.QtWebEngineWidgets import QWebEngineView
+                    from PyQt6.QtWidgets import (
+                        QApplication,
+                        QHBoxLayout,
+                        QLabel,
+                        QMainWindow,
+                        QPushButton,
+                        QVBoxLayout,
+                        QWidget,
+                    )
+                else:
+                    from PyQt5.QtCore import QCoreApplication, QEventLoop, Qt, QTimer, QUrl
+                    from PyQt5.QtWebEngineWidgets import (
+                        QWebEnginePage,
+                        QWebEngineProfile,
+                        QWebEngineScript,
+                        QWebEngineView,
+                    )
+                    from PyQt5.QtWidgets import (
+                        QApplication,
+                        QHBoxLayout,
+                        QLabel,
+                        QMainWindow,
+                        QPushButton,
+                        QVBoxLayout,
+                        QWidget,
+                    )
+                    if QApplication.instance() is None:
+                        for _aname in ("AA_EnableHighDpiScaling", "AA_UseHighDpiPixmaps", "AA_ShareOpenGLContexts"):
+                            _attr = getattr(Qt, _aname, None)
+                            if _attr is not None:
+                                try:
+                                    QCoreApplication.setAttribute(_attr, True)
+                                except Exception:
+                                    pass
+                _loaded = True
+                break
+            except ImportError as _imp_exc:
+                _last_exc = _imp_exc
+        if not _loaded:
+            raise _QtPopupUnavailable(str(_last_exc))
+    except _QtPopupUnavailable:
+        raise
     except Exception as exc:
         raise _QtPopupUnavailable(str(exc)) from exc
 
@@ -1332,7 +1390,7 @@ class PurePythonAuthFlow:
 
     def get_msa_token(self, force_refresh: bool = False) -> str:
         self._last_msa_was_interactive = False
-        if self.auth_method == "wam" and sys.platform == "win32":
+        if self.auth_method == "wam" and supports_windows_wam():
             return self._msal_broker_token(force_refresh=force_refresh)
 
         cached = self._get_live_cached_tokens()
@@ -1501,8 +1559,8 @@ class PurePythonAuthFlow:
             if isinstance(cached_xsts, dict) and _check_iso_valid(cached_xsts.get("expiresOn")):
                 return cached_xsts
 
-        # Fast path for MSAL tokens (Windows broker only on Windows)
-        if self.auth_method == "wam" and sys.platform == "win32":
+        # Fast path for MSAL tokens (Windows 10+ broker only)
+        if self.auth_method == "wam" and supports_windows_wam():
             msal_tok = self._msal_broker_token(force_refresh=(force_refresh and not self._last_msa_was_interactive))
             ut = self._get_xbl_user_token("d=" + msal_tok)
             return self._get_xsts_token(ut, None, None, relying_party)
@@ -1725,7 +1783,7 @@ def main():
             print("\nFastMCL Microsoft Sign-In")
             print("================================")
             print("Select sign-in method:")
-            if sys.platform == "win32":
+            if supports_windows_wam():
                 print("  [1] Windows Security Popup (PIN / Windows Hello)")
                 print("  [2] Popup Window (Built-in Microsoft sign-in window)")
                 print("  [3] Default Web Browser (Opens your default browser)")
@@ -1758,15 +1816,15 @@ def main():
         else:
             saved_tok = JsonCacheStore(cache_dir / "live-tokens.json").get_cached().get("token")
             saved_method = saved_tok.get("auth_method") if isinstance(saved_tok, dict) else None
-            if saved_method in ("wam", "popup", "browser", "device") and (saved_method != "wam" or sys.platform == "win32"):
+            if saved_method in ("wam", "popup", "browser", "device") and (saved_method != "wam" or supports_windows_wam()):
                 method = saved_method
             else:
-                method = "wam" if sys.platform == "win32" else "popup"
+                method = "wam" if supports_windows_wam() else "popup"
 
-    # WAM is Windows-only
-    if sys.platform != "win32" and method == "wam":
+    # WAM is Windows 10+ with pymsalruntime only
+    if not supports_windows_wam() and method == "wam":
         if explicit_wam:
-            msg = "Windows Security Popup (--wam) is only available on Windows."
+            msg = "Windows Security Popup (--wam) requires Windows 10 or newer with pymsalruntime."
             if args.json:
                 print(json.dumps({"error": "Unsupported platform", "details": msg}))
             else:

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import sys
 import json
 import os
@@ -127,18 +129,39 @@ download_assets = LazyModule("download_assets")
 command_executor = LazyModule("command_executor")
 download_mod_loaders = LazyModule("download_mod_loaders")
 
-from PyQt6 import QtCore
-from PyQt6.QtCore import Qt, QUrl, QUrlQuery, QProcess, QTimer, QRect, QEvent, QTime, QObject
+from backend.ui._qt import (
+    Qt,
+    QtCore,
+    QtGui,
+    QtWidgets,
+    import_qt_webengine,
+    supports_windows_wam,
+)
 try:
     QtCore.QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
 except Exception:
     pass
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QGridLayout, 
-                             QLabel, QProgressBar, QTextEdit, QHBoxLayout, QPushButton, QMessageBox, 
-                             QStackedWidget, QComboBox, QDialog, QCheckBox, QStyledItemDelegate, QStyle, QFileDialog, QGroupBox, QRadioButton,
-                             QListWidget, QListWidgetItem, QAbstractItemView, QSizePolicy, QSpinBox, QSplitter, QButtonGroup, QTabWidget, QScrollArea, QMenu, QFrame,
-                             QTreeWidget, QTreeWidgetItem, QHeaderView)
-from PyQt6.QtGui import QFont, QIcon, QPalette, QColor, QImage, QPainter, QPixmap, QMouseEvent, QCursor, QTextCursor, QAction, QGuiApplication
+QUrl, QUrlQuery, QProcess, QTimer, QRect, QEvent, QTime, QObject = (
+    QtCore.QUrl, QtCore.QUrlQuery, QtCore.QProcess, QtCore.QTimer, QtCore.QRect, QtCore.QEvent, QtCore.QTime, QtCore.QObject,
+)
+QByteArray, QBuffer, QIODevice = QtCore.QByteArray, QtCore.QBuffer, QtCore.QIODevice
+(
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QGridLayout,
+    QLabel, QProgressBar, QTextEdit, QHBoxLayout, QPushButton, QMessageBox,
+    QStackedWidget, QComboBox, QDialog, QCheckBox, QStyledItemDelegate, QStyle, QFileDialog, QGroupBox, QRadioButton,
+    QListWidget, QListWidgetItem, QAbstractItemView, QSizePolicy, QSpinBox, QSplitter, QButtonGroup, QTabWidget, QScrollArea, QMenu, QFrame,
+    QTreeWidget, QTreeWidgetItem, QHeaderView, QFormLayout, QLineEdit, QInputDialog,
+) = (
+    QtWidgets.QApplication, QtWidgets.QMainWindow, QtWidgets.QWidget, QtWidgets.QVBoxLayout, QtWidgets.QGridLayout,
+    QtWidgets.QLabel, QtWidgets.QProgressBar, QtWidgets.QTextEdit, QtWidgets.QHBoxLayout, QtWidgets.QPushButton, QtWidgets.QMessageBox,
+    QtWidgets.QStackedWidget, QtWidgets.QComboBox, QtWidgets.QDialog, QtWidgets.QCheckBox, QtWidgets.QStyledItemDelegate, QtWidgets.QStyle, QtWidgets.QFileDialog, QtWidgets.QGroupBox, QtWidgets.QRadioButton,
+    QtWidgets.QListWidget, QtWidgets.QListWidgetItem, QtWidgets.QAbstractItemView, QtWidgets.QSizePolicy, QtWidgets.QSpinBox, QtWidgets.QSplitter, QtWidgets.QButtonGroup, QtWidgets.QTabWidget, QtWidgets.QScrollArea, QtWidgets.QMenu, QtWidgets.QFrame,
+    QtWidgets.QTreeWidget, QtWidgets.QTreeWidgetItem, QtWidgets.QHeaderView, QtWidgets.QFormLayout, QtWidgets.QLineEdit, QtWidgets.QInputDialog,
+)
+QFont, QIcon, QPalette, QColor, QImage, QPainter, QPixmap, QMouseEvent, QCursor, QTextCursor, QAction, QGuiApplication, QDesktopServices = (
+    QtGui.QFont, QtGui.QIcon, QtGui.QPalette, QtGui.QColor, QtGui.QImage, QtGui.QPainter, QtGui.QPixmap,
+    QtGui.QMouseEvent, QtGui.QCursor, QtGui.QTextCursor, QtGui.QAction, QtGui.QGuiApplication, QtGui.QDesktopServices,
+)
 from utils import (
     ROOT_DIR, LINKABLE_GAME_SUBFOLDERS, profile_context, get_dir, get_available_versions, get_downloaded_versions, get_quick_play_options,
     delete_version_files, load_launcher_config, 
@@ -159,8 +182,6 @@ from utils import (
 )
 
 import struct
-from PyQt6.QtCore import QByteArray, QBuffer, QIODevice
-from PyQt6.QtWidgets import QFileDialog, QFormLayout, QLineEdit, QInputDialog, QMessageBox
 
 
 
@@ -2426,7 +2447,7 @@ class LauncherGUI(QMainWindow):
         self._pending_auth_profile = target_pid
         self._auth_cancelled_profile = target_pid
 
-        use_wam = sys.platform == "win32" and not force_popup
+        use_wam = supports_windows_wam() and not force_popup
         self._wam_fallback_eligible = use_wam
 
         auth_head = "--internal-ms-auth" if getattr(sys, "frozen", False) else get_script_path("ms_accounts.py")
@@ -3980,7 +4001,6 @@ class LauncherGUI(QMainWindow):
                 self.log(f"[System] Opened default web browser for sign-in ({url}). Code: {code}")
                 if code:
                     try:
-                        from PyQt6.QtGui import QGuiApplication
                         cb = QGuiApplication.clipboard()
                         if cb:
                             cb.setText(code)
@@ -3996,7 +4016,6 @@ class LauncherGUI(QMainWindow):
                 if code:
                     self.log(f"[System] Authentication code: {code} (Copied to clipboard)")
                     try:
-                        from PyQt6.QtGui import QGuiApplication
                         cb = QGuiApplication.clipboard()
                         if cb:
                             cb.setText(code)
@@ -4050,7 +4069,7 @@ class LauncherGUI(QMainWindow):
         if exitCode != 0 or not getattr(self, "_login_succeeded", False) or not self.auth_data:
             self._revert_cancelled_auth_profile()
 
-            if getattr(self, "_wam_fallback_eligible", False) and sys.platform == "win32":
+            if getattr(self, "_wam_fallback_eligible", False) and supports_windows_wam():
                 self._wam_fallback_eligible = False
                 from_launch = getattr(self, "_auth_from_launch", False)
                 preserve_force = getattr(self, "_auth_was_force_new", False)
@@ -4711,8 +4730,13 @@ class LauncherGUI(QMainWindow):
         )
         loading_layout.addWidget(self.loading_label)
         
-        from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineScript
-        from PyQt6.QtWebEngineWidgets import QWebEngineView
+        _web_core, _web_widgets = import_qt_webengine()
+        QWebEnginePage, QWebEngineProfile, QWebEngineScript = (
+            _web_core.QWebEnginePage,
+            _web_core.QWebEngineProfile,
+            _web_core.QWebEngineScript,
+        )
+        QWebEngineView = _web_widgets.QWebEngineView
         from utils import get_active_profile_id
         active_id = get_active_profile_id()
 
@@ -4910,7 +4934,6 @@ class LauncherGUI(QMainWindow):
         # Fallback when already in device_code mode
         target_url = getattr(self, "_browser_start_url", None) or "https://www.microsoft.com/link"
         try:
-            from PyQt6.QtGui import QDesktopServices
             QDesktopServices.openUrl(QUrl(target_url))
         except Exception:
             pass
@@ -5148,11 +5171,11 @@ def __getattr__(name: str):
         from backend.ui.widgets import CustomWebPage
         return CustomWebPage
     if name == "QWebEngineView":
-        from PyQt6.QtWebEngineWidgets import QWebEngineView
-        return QWebEngineView
+        _, _web_widgets = import_qt_webengine()
+        return _web_widgets.QWebEngineView
     if name in ("QWebEngineProfile", "QWebEnginePage"):
-        from PyQt6 import QtWebEngineCore
-        return getattr(QtWebEngineCore, name)
+        _web_core, _ = import_qt_webengine()
+        return getattr(_web_core, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

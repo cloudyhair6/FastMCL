@@ -8,10 +8,13 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from PyQt6 import QtCore
-from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QTimer, Qt
-from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPalette, QPixmap
-from PyQt6.QtWidgets import QApplication, QComboBox
+from backend.ui._qt import Qt, QtCore, import_qt_svg
+QBuffer, QByteArray, QIODevice, QTimer = QtCore.QBuffer, QtCore.QByteArray, QtCore.QIODevice, QtCore.QTimer
+from backend.ui._qt import QtGui, QtWidgets
+QColor, QIcon, QImage, QPainter, QPalette, QPixmap = (
+    QtGui.QColor, QtGui.QIcon, QtGui.QImage, QtGui.QPainter, QtGui.QPalette, QtGui.QPixmap,
+)
+QApplication, QComboBox = QtWidgets.QApplication, QtWidgets.QComboBox
 
 from backend.ui._compat import (
     _root_dir,
@@ -158,7 +161,7 @@ def _render_svg_pixmap(
     px_h = max(1, int(height * effective_scale + 0.5))
 
     try:
-        from PyQt6.QtSvg import QSvgRenderer
+        QSvgRenderer = import_qt_svg().QSvgRenderer
 
         renderer = QSvgRenderer(path_str)
         if renderer.isValid():

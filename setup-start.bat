@@ -5,13 +5,22 @@ where py >nul 2>&1 && (
     py -3 -c "import sys" >nul 2>&1 && set "PY_CMD=py -3"
 )
 if not defined PY_CMD (
+    where py >nul 2>&1 && (
+        py -3.8 -c "import sys" >nul 2>&1 && set "PY_CMD=py -3.8"
+    )
+)
+if not defined PY_CMD (
     where python >nul 2>&1 && (
         python -c "import sys; raise SystemExit(0 if sys.version_info[0]>=3 else 1)" >nul 2>&1 && set "PY_CMD=python"
     )
 )
+if not defined PY_CMD if exist "%LOCALAPPDATA%\Programs\Python\Python38-Win7\python.exe" (
+    set "PY_CMD=%LOCALAPPDATA%\Programs\Python\Python38-Win7\python.exe"
+)
 if not defined PY_CMD (
     echo [Error] Python 3 was not found on this computer.
-    echo Install Python 3 from https://www.python.org/downloads/ or use the Compiled build ^(FastMCL.exe^).
+    echo - On Windows 7: install Python 3.8.10 ^(x64/x86^) from https://www.python.org/downloads/release/python-3810/ or use FastMCL-Win7.exe
+    echo - On Windows 10/11: install Python 3.10+ from https://www.python.org/downloads/ or use FastMCL.exe
     pause
     exit /b 1
 )

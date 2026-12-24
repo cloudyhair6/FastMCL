@@ -4,25 +4,24 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from PyQt6 import QtCore
-from PyQt6.QtCore import QUrl, QUrlQuery, Qt
-from PyQt6.QtGui import QColor, QFont, QPixmap
-from PyQt6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QFileDialog,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QMessageBox,
-    QPushButton,
-    QRadioButton,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
-)
+from backend.ui._qt import Qt, QtCore, QtGui, QtWidgets, import_qt_webengine
+QUrl, QUrlQuery = QtCore.QUrl, QtCore.QUrlQuery
+QColor, QFont, QPixmap = QtGui.QColor, QtGui.QFont, QtGui.QPixmap
+QApplication = QtWidgets.QApplication
+QCheckBox = QtWidgets.QCheckBox
+QComboBox = QtWidgets.QComboBox
+QDialog = QtWidgets.QDialog
+QFileDialog = QtWidgets.QFileDialog
+QGroupBox = QtWidgets.QGroupBox
+QHBoxLayout = QtWidgets.QHBoxLayout
+QLabel = QtWidgets.QLabel
+QMessageBox = QtWidgets.QMessageBox
+QProgressDialog = QtWidgets.QProgressDialog
+QPushButton = QtWidgets.QPushButton
+QRadioButton = QtWidgets.QRadioButton
+QSizePolicy = QtWidgets.QSizePolicy
+QVBoxLayout = QtWidgets.QVBoxLayout
+QWidget = QtWidgets.QWidget
 
 from backend.ui._compat import (
     bridge_call,
@@ -188,7 +187,8 @@ class ChangeSkinDialog(QDialog):
             self.preview_cape_path = "preview_cape.png"
             
         # Background: 3D preview overlaying the whole window
-        from PyQt6.QtWebEngineWidgets import QWebEngineView
+        _, _web_widgets = import_qt_webengine()
+        QWebEngineView = _web_widgets.QWebEngineView
         self.web_view = QWebEngineView(self)
         self.web_view.setGeometry(0, 0, 350, 520)
         _configure_skin_webview(self.web_view)
@@ -452,7 +452,6 @@ class ChangeSkinDialog(QDialog):
             if self.parent() and hasattr(self.parent().window(), "login_btn"): self.parent().window().login_btn.setVisible(True)
             return
 
-        from PyQt6.QtWidgets import QProgressDialog
         progress = QProgressDialog("Updating player profile...", "Cancel", 0, 100, self)
         progress.setWindowTitle("Saving")
         progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -633,7 +632,8 @@ class ProfileBannerWidget(QWidget):
         self._textures = textures
 
         # 2. Left: 3D Skin Renderer and Change Skin button
-        from PyQt6.QtWebEngineWidgets import QWebEngineView
+        _, _web_widgets = import_qt_webengine()
+        QWebEngineView = _web_widgets.QWebEngineView
         self.left_widget = QWidget()
         left_layout = QVBoxLayout(self.left_widget)
         left_layout.setContentsMargins(0, 0, 0, 0)
@@ -820,7 +820,6 @@ class ProfileBannerWidget(QWidget):
     def _load_skin_viewer(self):
         if getattr(self, "_game_paused", False) or not self.html_url or not getattr(self, "web_view", None):
             return
-        from PyQt6.QtCore import QUrlQuery
         bg_hex = get_theme_window_bg_hex()
         try:
             self.web_view.page().setBackgroundColor(QColor(bg_hex))
@@ -987,7 +986,6 @@ class ProfileBannerWidget(QWidget):
             )
 
         if hasattr(self, 'skin_spacer'):
-            from PyQt6.QtWidgets import QSizePolicy
             self.skin_spacer.changeSize(1, -30 if show_skin else 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
             self.left_widget.layout().invalidate()
 
@@ -1030,7 +1028,8 @@ class ProfileBannerWidget(QWidget):
             except Exception:
                 pass
             try:
-                from PyQt6.QtWebEngineCore import QWebEnginePage
+                _web_core, _ = import_qt_webengine()
+                QWebEnginePage = _web_core.QWebEnginePage
                 if page and hasattr(QWebEnginePage, "LifecycleState") and hasattr(page, "setLifecycleState"):
                     page.setLifecycleState(QWebEnginePage.LifecycleState.Discarded)
                     if page.lifecycleState() != QWebEnginePage.LifecycleState.Discarded:
@@ -1078,7 +1077,8 @@ class ProfileBannerWidget(QWidget):
                 page = self.web_view.page()
                 if page and hasattr(page, "setVisible"):
                     page.setVisible(show_skin)
-                from PyQt6.QtWebEngineCore import QWebEnginePage
+                _web_core, _ = import_qt_webengine()
+                QWebEnginePage = _web_core.QWebEnginePage
                 if page and hasattr(QWebEnginePage, "LifecycleState") and hasattr(page, "setLifecycleState"):
                     page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
             except Exception:

@@ -9,6 +9,8 @@ Features:
 - Requirements check: checks if requirements.txt changed or any package/dependency is not installed/outdated.
   If needed, launches pip install with a progress bar and status output.
 """
+from __future__ import annotations
+
 import base64
 import concurrent.futures
 import hashlib
@@ -26,17 +28,35 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-try:
-    from PyQt6.QtCore import QObject, Qt, QThread, QTimer, QProcess, pyqtSignal
-    from PyQt6.QtGui import QFont
-    from PyQt6.QtWidgets import (
-        QApplication, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout,
-        QLabel, QMessageBox, QProgressBar, QPushButton, QTextBrowser, QTextEdit,
-        QVBoxLayout,
-    )
-    HAS_PYQT6 = True
-except ImportError:
-    HAS_PYQT6 = False
+QT_API = 0
+HAS_QT = False
+_qt_pref = (os.environ.get("FASTMCL_QT_API") or "").strip()
+for _qt_pkg in (("PyQt5", "PyQt6") if _qt_pref == "5" else (("PyQt6",) if _qt_pref == "6" else ("PyQt6", "PyQt5"))):
+    try:
+        if _qt_pkg == "PyQt6":
+            from PyQt6.QtCore import QObject, Qt, QThread, QTimer, QProcess, pyqtSignal
+            from PyQt6.QtGui import QFont
+            from PyQt6.QtWidgets import (
+                QApplication, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout,
+                QLabel, QMessageBox, QProgressBar, QPushButton, QTextBrowser, QTextEdit,
+                QVBoxLayout,
+            )
+            QT_API = 6
+        else:
+            from PyQt5.QtCore import QObject, Qt, QThread, QTimer, QProcess, pyqtSignal
+            from PyQt5.QtGui import QFont
+            from PyQt5.QtWidgets import (
+                QApplication, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout,
+                QLabel, QMessageBox, QProgressBar, QPushButton, QTextBrowser, QTextEdit,
+                QVBoxLayout,
+            )
+            QT_API = 5
+        HAS_QT = True
+        break
+    except ImportError:
+        continue
+HAS_PYQT6 = HAS_QT
+if not HAS_QT:
     QObject = Qt = QTimer = QProcess = QFont = None
 
     class QThread:  # type: ignore[no-redef]
@@ -52,8 +72,8 @@ OWNER = "cloudyhair6"
 REPO = "FastMCL"
 USER_AGENT = "Python-Latest-Version-Detector"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
-DEFAULT_LAUNCHER_VERSION = "v3.3"
-DEFAULT_IS_PRERELEASE = False
+DEFAULT_LAUNCHER_VERSION = "v3.4-pre01"
+DEFAULT_IS_PRERELEASE = True
 
 
 def _resolve_root_dir() -> Path:
@@ -275,7 +295,49 @@ def _download_via_curl(url, headers=None, timeout=30):
     return None
 
 
-def download_raw_url(url, extra_headers=None, timeout=15):
+def _call_with_optional_chunk_cb(fn, *args, chunk_progress_cb=None, **kwargs):
+    """Call `fn` with `chunk_progress_cb` only when its signature accepts it (safe for mocked test functions)."""
+    if chunk_progress_cb is not None:
+        try:
+            import inspect
+            sig = inspect.signature(fn)
+            if "chunk_progress_cb" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return fn(*args, chunk_progress_cb=chunk_progress_cb, **kwargs)
+        except Exception:
+            pass
+    return fn(*args, **kwargs)
+
+
+def _read_http_response_bytes(resp, chunk_progress_cb=None):
+    """Read HTTP response bytes while streaming per-chunk byte counts to `chunk_progress_cb`."""
+    if chunk_progress_cb is None:
+        return resp.read()
+    total_len = None
+    try:
+        cl = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+        if cl is not None and str(cl).strip().isdigit():
+            val = int(str(cl).strip())
+            if val > 0:
+                total_len = val
+    except Exception:
+        total_len = None
+
+    buf = bytearray()
+    downloaded = 0
+    chunk_progress_cb(0, total_len)
+    while True:
+        chunk = resp.read(32768)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        downloaded += len(chunk)
+        chunk_progress_cb(downloaded, total_len)
+    return bytes(buf)
+
+
+def download_raw_url(url, extra_headers=None, timeout=15, chunk_progress_cb=None):
     """
     Download raw content from a URL with automatic SSL certificate verification
     fallback (for macOS Python installs without certificates) and system curl fallback.
@@ -305,7 +367,7 @@ def download_raw_url(url, extra_headers=None, timeout=15):
             try:
                 with opener.open(req, timeout=timeout) as resp:
                     if resp.status == 200:
-                        return resp.read()
+                        return _read_http_response_bytes(resp, chunk_progress_cb=chunk_progress_cb)
             except urllib.error.HTTPError as e:
                 last_error = f"HTTP {e.code}: {e.reason}"
                 if e.code == 401 and use_auth:
@@ -327,7 +389,7 @@ def download_raw_url(url, extra_headers=None, timeout=15):
             try:
                 with fallback_opener.open(req, timeout=timeout) as resp:
                     if resp.status == 200:
-                        return resp.read()
+                        return _read_http_response_bytes(resp, chunk_progress_cb=chunk_progress_cb)
             except urllib.error.HTTPError as e:
                 last_error = f"HTTP {e.code}: {e.reason}"
                 if e.code == 401 and use_auth:
@@ -1059,18 +1121,27 @@ def get_repo_tree(tag: str):
     return []
 
 
-def download_file_content(path: str, tag: str):
+def download_file_content(path: str, tag: str, chunk_progress_cb=None):
     encoded_path = urllib.parse.quote(path)
     refs = (tag, tag.lstrip("v") if tag.startswith("v") else f"v{tag}", "main")
     for ref in refs:
         api_url = f"https://api.github.com/repos/{OWNER}/{REPO}/contents/{encoded_path}?ref={ref}"
-        content = download_raw_url(api_url, extra_headers={"Accept": "application/vnd.github.v3.raw"})
+        content = _call_with_optional_chunk_cb(
+            download_raw_url,
+            api_url,
+            extra_headers={"Accept": "application/vnd.github.v3.raw"},
+            chunk_progress_cb=chunk_progress_cb,
+        )
         if content is not None:
             return content
 
     for ref in refs:
         raw_url = f"https://raw.githubusercontent.com/{OWNER}/{REPO}/{ref}/{encoded_path}"
-        content = download_raw_url(raw_url)
+        content = _call_with_optional_chunk_cb(
+            download_raw_url,
+            raw_url,
+            chunk_progress_cb=chunk_progress_cb,
+        )
         if content is not None:
             return content
     return None
@@ -1316,6 +1387,24 @@ def _is_ignored_rel_path(rel_path: str, ignore_set: set[str]) -> bool:
     return any(norm == ig or norm.startswith(ig + "/") for ig in ignore_set)
 
 
+def prefers_win7_binary() -> bool:
+    """Return True when the host/runtime should prefer Windows 7 (Python 3.8 + PyQt5) binaries."""
+    if os.name != "nt":
+        return False
+    if (os.environ.get("FASTMCL_WIN7") or "").strip() == "1":
+        return True
+    if sys.version_info < (3, 9):
+        return True
+    if getattr(sys, "frozen", False) and "-win7" in os.path.basename(sys.executable).lower():
+        return True
+    try:
+        if sys.getwindowsversion()[:2] < (10, 0):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def resolve_release_assets(
     paths,
     release_assets,
@@ -1418,7 +1507,31 @@ def resolve_release_assets(
         stem = os.path.splitext(base_name)[0].lower()
 
         found_for_req = False
-        for asset in rel_list:
+        if plat == "win" and prefers_win7_binary() and base_name.endswith(".exe") and "-win7" not in stem:
+            parent_rel = os.path.dirname(clean)
+            win7_names = {f"{stem}-win7.exe", f"{stem}-win7.exe.zip", f"{stem}-win7.zip"}
+            for asset in rel_list:
+                if not isinstance(asset, dict):
+                    continue
+                a_name = str(asset.get("name") or "").strip()
+                a_low = a_name.lower()
+                a_url = str(asset.get("browser_download_url") or asset.get("url") or "").strip()
+                if not a_name or not a_url or _is_ignored_rel_path(a_low, ignore_set):
+                    continue
+                if a_low in win7_names:
+                    win7_rel = f"{parent_rel}/{os.path.basename(a_name) if not a_low.endswith('.zip') else (os.path.splitext(os.path.basename(clean))[0] + '-Win7.exe')}".lstrip("/")
+                    _add_asset(
+                        a_name,
+                        a_url,
+                        size=asset.get("size"),
+                        target_rel=win7_rel,
+                        extract_zip=a_low.endswith(".zip"),
+                        matched_targets=[raw_req],
+                    )
+                    found_for_req = True
+                    break
+
+        for asset in ([] if found_for_req else rel_list):
             if not isinstance(asset, dict):
                 continue
             a_name = str(asset.get("name") or "").strip()
@@ -1597,20 +1710,86 @@ def _extract_zip_bytes(zip_bytes: bytes, install_dir: str, ignore_files=None, ex
 
 
 def perform_download_concurrently(files, tag, install_dir, progress_cb=None, assets=None, ignore_files=None):
+    import time
+
     os.makedirs(install_dir, exist_ok=True)
     file_list = list(files or [])
     asset_list = list(assets or [])
-    total = len(file_list) + len(asset_list)
+    total_items = len(file_list) + len(asset_list)
+    if total_items == 0:
+        return
+
+    SCALE = 1000
+    known_asset_sizes = [
+        float(a["size"]) for a in asset_list if isinstance(a.get("size"), (int, float)) and a["size"] > 0
+    ]
+    default_weight = (sum(known_asset_sizes) / len(known_asset_sizes)) if known_asset_sizes else 1.0
+    weights = [1.0] * len(file_list) + [
+        (float(a["size"]) if isinstance(a.get("size"), (int, float)) and a["size"] > 0 else default_weight)
+        for a in asset_list
+    ]
+    total_weight = sum(weights) or float(total_items)
+    fractions = [0.0] * total_items
+
     completed = 0
     lock = threading.Lock()
     errors: list[str] = []
+    state = {"cur": 0, "last_emit": 0.0, "msg": "Starting download..."}
 
-    def task(fp):
+    def _emit_locked(msg=None, force=False, cap_max=999):
+        if msg:
+            state["msg"] = msg
+        if not progress_cb:
+            return
+        now = time.monotonic()
+        ratio = sum(weights[i] * fractions[i] for i in range(total_items)) / total_weight
+        cur = max(state["cur"], min(cap_max, int(round(ratio * SCALE))))
+        if not force and (now - state["last_emit"] < 0.04) and cur < state["cur"] + 5:
+            return
+        state["cur"] = cur
+        state["last_emit"] = now
+        progress_cb(cur, SCALE, state["msg"])
+
+    def _make_chunk_cb(idx, label_name, known_size=None):
+        short = os.path.basename(str(label_name).rstrip("/\\")) or str(label_name)
+
+        def _on_chunk(done_bytes, resp_total):
+            denom = resp_total if (resp_total and resp_total > 0) else (known_size if (known_size and known_size > 0) else None)
+            if denom and denom > 0:
+                frac = min(0.98, 0.98 * (done_bytes / float(denom)))
+                if denom >= 102400:
+                    msg = f"Downloading {short} ({done_bytes / (1024 * 1024):.1f} / {denom / (1024 * 1024):.1f} MB)"
+                else:
+                    msg = f"Downloading {short}"
+            else:
+                frac = min(0.90, 0.90 * done_bytes / (done_bytes + 262144.0)) if done_bytes > 0 else 0.0
+                if done_bytes >= 102400:
+                    msg = f"Downloading {short} ({done_bytes / (1024 * 1024):.1f} MB)"
+                else:
+                    msg = f"Downloading {short}"
+            with lock:
+                if frac > fractions[idx]:
+                    fractions[idx] = frac
+                _emit_locked(msg=msg, force=(done_bytes == 0))
+
+        return _on_chunk
+
+    def task(idx, fp):
         nonlocal completed
+        short = os.path.basename(fp) or fp
         try:
             local_fp = Path(install_dir) / fp.replace("/", os.sep)
-            data = download_file_content(fp, tag)
+            data = _call_with_optional_chunk_cb(
+                download_file_content,
+                fp,
+                tag,
+                chunk_progress_cb=_make_chunk_cb(idx, short),
+            )
             if data is not None:
+                with lock:
+                    if fractions[idx] < 0.98:
+                        fractions[idx] = 0.98
+                    _emit_locked(msg=f"Installing {short}...", force=True)
                 is_exec = fp.endswith((".command", ".sh", ".py")) or ".app/Contents/MacOS/" in fp
                 _write_bytes_atomic(local_fp, data, make_exec=is_exec)
             else:
@@ -1623,17 +1802,33 @@ def perform_download_concurrently(files, tag, install_dir, progress_cb=None, ass
         finally:
             with lock:
                 completed += 1
-                if progress_cb:
-                    progress_cb(completed, total, fp)
+                fractions[idx] = 1.0
+                cap = SCALE if completed >= total_items else 999
+                _emit_locked(msg=f"Downloaded {short}" if completed < total_items else f"Finished {short}", force=True, cap_max=cap)
 
-    def asset_task(asset_info):
+    def asset_task(idx, asset_info):
         nonlocal completed
         name = asset_info.get("name") or asset_info.get("target_path") or "release_asset"
+        short = os.path.basename(str(name)) or str(name)
+        known_sz = asset_info.get("size") if isinstance(asset_info.get("size"), (int, float)) else None
         try:
             url = asset_info.get("browser_download_url") or asset_info.get("url")
-            data = download_raw_url(url, extra_headers={"Accept": "application/octet-stream"}, timeout=120)
+            data = _call_with_optional_chunk_cb(
+                download_raw_url,
+                url,
+                extra_headers={"Accept": "application/octet-stream"},
+                timeout=120,
+                chunk_progress_cb=_make_chunk_cb(idx, short, known_size=known_sz),
+            )
             if not data:
                 raise RuntimeError(f"Failed to download release asset '{name}'")
+            with lock:
+                if fractions[idx] < 0.98:
+                    fractions[idx] = 0.98
+                _emit_locked(
+                    msg=f"Extracting {short}..." if asset_info.get("extract_zip") else f"Installing {short}...",
+                    force=True,
+                )
             if asset_info.get("extract_zip"):
                 _extract_zip_bytes(
                     data,
@@ -1653,17 +1848,18 @@ def perform_download_concurrently(files, tag, install_dir, progress_cb=None, ass
         finally:
             with lock:
                 completed += 1
-                if progress_cb:
-                    progress_cb(completed, total, name)
-
-    if total == 0:
-        return
+                fractions[idx] = 1.0
+                cap = SCALE if completed >= total_items else 999
+                _emit_locked(msg=f"Downloaded {short}" if completed < total_items else f"Finished {short}", force=True, cap_max=cap)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-        futures = [executor.submit(task, f) for f in file_list] + [executor.submit(asset_task, a) for a in asset_list]
+        base = len(file_list)
+        futures = [executor.submit(task, i, f) for i, f in enumerate(file_list)] + [
+            executor.submit(asset_task, base + j, a) for j, a in enumerate(asset_list)
+        ]
         concurrent.futures.wait(futures)
 
-    if (asset_list and any(err.startswith("Asset ") for err in errors)) or (total > 0 and len(errors) >= total):
+    if (asset_list and any(err.startswith("Asset ") for err in errors)) or (total_items > 0 and len(errors) >= total_items):
         raise RuntimeError("; ".join(errors))
 
 
@@ -1701,7 +1897,12 @@ def detect_relaunch_script(install_dir: Path | str | None = None, build_type: st
     bt = normalize_build_type(build_type if build_type is not None else load_config(base).get("build_type"))
     if bt != "source":
         if os.name == "nt":
-            for rel in ("FastMCL.exe", "FastMCL/FastMCL.exe"):
+            win_cands = (
+                ("FastMCL-Win7.exe", "FastMCL-Win7/FastMCL-Win7.exe", "FastMCL.exe", "FastMCL/FastMCL.exe")
+                if prefers_win7_binary()
+                else ("FastMCL.exe", "FastMCL/FastMCL.exe", "FastMCL-Win7.exe", "FastMCL-Win7/FastMCL-Win7.exe")
+            )
+            for rel in win_cands:
                 if (base / rel).exists():
                     return rel
         elif sys.platform == "darwin":
@@ -1905,7 +2106,10 @@ def run_update_check(
             pass
 
     if relaunch:
-        target_script = relaunch_script or detect_relaunch_script(install_dir, build_type=eff_build_type)
+        target_script = relaunch_script
+        if target_script and not (Path(install_dir) / target_script.replace("/", os.sep)).exists():
+            target_script = None
+        target_script = target_script or detect_relaunch_script(install_dir, build_type=eff_build_type)
         _launch_relaunch_target(install_dir, target_script)
     return True
 
@@ -1963,9 +2167,12 @@ def _marker_matches(marker_str: str) -> bool:
     except Exception:
         expr = marker_str.strip()
         env = {
+            "python_version": ".".join(str(x) for x in sys.version_info[:2]),
             "sys_platform": sys.platform,
             "os_name": os.name,
             "platform_release": platform.release(),
+            "platform_system": platform.system(),
+            "platform_machine": platform.machine(),
         }
         try:
             for k, v in env.items():
@@ -2033,10 +2240,13 @@ def find_unsatisfied_requirements() -> list[str]:
 
         if extras and "broker" in extras.lower() and os.name == "nt":
             try:
-                md.version("pymsalruntime")
+                if sys.getwindowsversion().major >= 10:
+                    md.version("pymsalruntime")
             except md.PackageNotFoundError:
                 missing.append(f"{line} (missing pymsalruntime for broker)")
                 continue
+            except Exception:
+                pass
 
     return missing
 
