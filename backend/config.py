@@ -240,8 +240,8 @@ def _read_json_dict(path: Path) -> dict:
 
 def migrate_split_root_configs(root_dir: Optional[Path] = None) -> dict[str, bool]:
     """
-    Separate legacy `updater` and `compiler` blocks out of `launcher_config.json`
-    into `updater_config.json` and `compiler_config.json` without losing user settings.
+    Merge any legacy `updater_config.json` (or flat top-level updater keys) into
+    `launcher_config.json["updater"]` and keep `compiler` settings in `compiler_config.json`.
     Returns a summary dict showing which files were updated/migrated.
     """
     base = Path(root_dir) if root_dir is not None else get_launcher_config_path().parent
@@ -251,28 +251,35 @@ def migrate_split_root_configs(root_dir: Optional[Path] = None) -> dict[str, boo
     res = {"updater_migrated": False, "compiler_migrated": False, "launcher_cleaned": False}
 
     raw = _read_json_dict(l_path)
-    if not raw:
+    legacy_u = _read_json_dict(u_path) if u_path.is_file() else {}
+    if not raw and not legacy_u and not u_path.exists():
         return res
 
     changed = False
-    # 1. Migrate updater block or flat legacy updater keys -> updater_config.json
-    if "updater" in raw or any(k in raw for k in ("current_version", "selected_options", "install_dir")):
-        upd_block = raw.pop("updater", None)
-        if not isinstance(upd_block, dict) or not upd_block:
-            upd_block = {
-                k: raw.pop(k)
-                for k in ("current_version", "selected_options", "channel", "build_type", "install_dir")
-                if k in raw
-            }
-        else:
-            for k in ("current_version", "selected_options", "channel", "build_type", "install_dir"):
-                raw.pop(k, None)
-        changed = True
-        if isinstance(upd_block, dict) and upd_block and not u_path.exists():
-            _write_json_atomic(u_path, upd_block)
-            res["updater_migrated"] = True
+    existing_upd = dict(raw.get("updater")) if isinstance(raw.get("updater"), dict) else {}
 
-    # 2. Migrate compiler block -> compiler_config.json
+    # 1. Fold any flat top-level updater keys into `updater` sub-dict
+    flat_upd = {}
+    for k in ("current_version", "selected_options", "channel", "build_type", "install_dir"):
+        if k in raw:
+            flat_upd[k] = raw.pop(k)
+            changed = True
+
+    # 2. Merge legacy updater_config.json into launcher_config.json["updater"] and remove updater_config.json
+    if legacy_u or flat_upd:
+        merged_upd = {**flat_upd, **legacy_u, **existing_upd}
+        if merged_upd != existing_upd or "updater" not in raw:
+            raw["updater"] = merged_upd
+            changed = True
+            res["updater_migrated"] = True
+    if u_path.exists():
+        try:
+            u_path.unlink()
+            res["updater_migrated"] = True
+        except OSError:
+            pass
+
+    # 3. Migrate compiler block -> compiler_config.json
     if "compiler" in raw:
         comp_block = raw.pop("compiler", None)
         changed = True
@@ -295,9 +302,12 @@ def invalidate_cache() -> None:
 
 
 def load_launcher_config(root_dir: Optional[Path] = None) -> dict[str, Any]:
-    """Load `launcher_config.json` with single-stat caching and clean separation from updater/compiler blocks."""
+    """Load `launcher_config.json` (including its `updater` section), auto-merging legacy `updater_config.json`."""
     global _cfg_cache, _cfg_mtime_sig, _cfg_path_cached
     config_path = get_launcher_config_path(root_dir)
+    legacy_u_path = config_path.parent / "updater_config.json"
+    if legacy_u_path.exists():
+        migrate_split_root_configs(config_path.parent)
     try:
         st = config_path.stat()
     except OSError:
@@ -308,8 +318,7 @@ def load_launcher_config(root_dir: Optional[Path] = None) -> dict[str, Any]:
     try:
         data = json.loads(config_path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            # Auto-separate legacy embedded blocks once if detected on real disk config
-            if "updater" in data or "compiler" in data or any(
+            if "compiler" in data or any(
                 k in data for k in ("current_version", "selected_options", "install_dir")
             ):
                 migrate_split_root_configs(config_path.parent)
@@ -326,12 +335,21 @@ def load_launcher_config(root_dir: Optional[Path] = None) -> dict[str, Any]:
 
 
 def save_launcher_config(config: dict, root_dir: Optional[Path] = None) -> None:
-    """Persist `launcher_config.json` atomically without writing unrelated updater/compiler keys."""
+    """Persist `launcher_config.json` atomically while preserving any existing `updater` block."""
     global _cfg_cache, _cfg_mtime_sig, _cfg_path_cached
     config_path = get_launcher_config_path(root_dir)
     clean = dict(config or {})
-    clean.pop("updater", None)
     clean.pop("compiler", None)
+    if "updater" not in clean:
+        prev_upd = None
+        if _cfg_cache is not None and _cfg_path_cached == config_path and isinstance(_cfg_cache.get("updater"), dict):
+            prev_upd = dict(_cfg_cache["updater"])
+        elif config_path.is_file():
+            disk_raw = _read_json_dict(config_path)
+            if isinstance(disk_raw.get("updater"), dict):
+                prev_upd = dict(disk_raw["updater"])
+        if prev_upd:
+            clean["updater"] = prev_upd
     _write_json_atomic(config_path, clean)
     try:
         st = config_path.stat()
@@ -988,7 +1006,6 @@ def main() -> int:
         paths = {
             "root_dir": str(root),
             "launcher_config": str(root / "launcher_config.json"),
-            "updater_config": str(root / "updater_config.json"),
             "compiler_config": str(root / "compiler_config.json"),
             "download_options": str(root / "download_options.json"),
             "cache_dir": str(root / ".cache"),
@@ -1000,9 +1017,10 @@ def main() -> int:
                 print(f"  {k:18}: {v}")
 
     if args.show:
+        l_cfg = load_launcher_config(root)
         payload = {
-            "launcher_config": load_launcher_config(root),
-            "updater_config": _read_json_dict(root / "updater_config.json"),
+            "launcher_config": l_cfg,
+            "updater_config": l_cfg.get("updater", {}),
             "compiler_config": _read_json_dict(root / "compiler_config.json"),
         }
         print(json.dumps(payload, indent=2))

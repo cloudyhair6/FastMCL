@@ -9,7 +9,7 @@ Features:
 - Fetches available download options from the latest release of cloudyhair6/FastMCL.
 - Presents a graphical checkbox menu to choose options (supports PyQt6, PyQt5, or native Tkinter fallback).
 - Downloads all selected platform files with concurrent downloads and a progress bar.
-- Stores updater state cleanly in `updater_config.json` (separate from `launcher_config.json`) so the launcher and auto-updater work seamlessly.
+- Stores updater state cleanly in `launcher_config.json` (under `"updater"`) so the launcher and auto-updater share a single config file.
 - Self-deletion: If this installer script itself is NOT listed in the selected download options,
   it automatically removes itself from disk after a successful installation.
 """
@@ -33,8 +33,8 @@ from pathlib import Path
 OWNER = "cloudyhair6"
 REPO = "FastMCL"
 USER_AGENT = "Python-Latest-Version-Detector"
-CONFIG_FILE = "updater_config.json"
-LEGACY_UPDATER_CONFIG_FILE = "launcher_config.json"
+CONFIG_FILE = "launcher_config.json"
+LEGACY_UPDATER_CONFIG_FILE = "updater_config.json"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
 DEFAULT_LAUNCHER_VERSION = "v3.4-pre01"
 DEFAULT_IS_PRERELEASE = True
@@ -610,7 +610,7 @@ def extract_build_types(download_options=None, selected_opts=None):
         sources.append(local_opts)
 
     found = []
-    reserved_non_variant = {"win", "macos", "other", "files", "update ignore files", "release assets", "assets"}
+    reserved_non_variant = set(ALL_PLATFORM_KEYS) | {"files", "update ignore files", "release assets", "assets"}
     for src in sources:
         opt_names = extract_download_option_names(src)
         inspect_opts = [o for o in (selected_opts or opt_names) if o in opt_names] or opt_names
@@ -1057,13 +1057,70 @@ def download_file_content(path, tag, chunk_progress_cb=None):
     return None
 
 
+ALL_PLATFORM_KEYS = ("win10", "win11", "win7", "win", "macos", "other")
+
+
+def get_true_windows_version():
+    """Return un-shimmed Windows `(major, minor, build)` via ntdll.RtlGetVersion (or `(0, 0, 0)` off Windows)."""
+    override = (os.environ.get("FASTMCL_WIN_VER") or "").strip()
+    if override:
+        parts = [int(x) for x in override.split(".") if x.strip().isdigit()]
+        while len(parts) < 3:
+            parts.append(0)
+        return (parts[0], parts[1], parts[2])
+    if os.name != "nt":
+        return (0, 0, 0)
+    try:
+        import ctypes
+
+        class _OSVERSIONINFOW(ctypes.Structure):
+            _fields_ = [
+                ("dwOSVersionInfoSize", ctypes.c_ulong),
+                ("dwMajorVersion", ctypes.c_ulong),
+                ("dwMinorVersion", ctypes.c_ulong),
+                ("dwBuildNumber", ctypes.c_ulong),
+                ("dwPlatformId", ctypes.c_ulong),
+                ("szCSDVersion", ctypes.c_wchar * 128),
+            ]
+
+        info = _OSVERSIONINFOW()
+        info.dwOSVersionInfoSize = ctypes.sizeof(_OSVERSIONINFOW)
+        if ctypes.windll.ntdll.RtlGetVersion(ctypes.byref(info)) == 0 and info.dwMajorVersion > 0:
+            return (int(info.dwMajorVersion), int(info.dwMinorVersion), int(info.dwBuildNumber))
+    except Exception:
+        pass
+    try:
+        wv = sys.getwindowsversion()
+        return (int(wv[0]), int(wv[1]), int(wv[2]))
+    except Exception:
+        return (10, 0, 0)
+
+
 def get_platform_key():
-    """Return normalized platform key used by download_options.json ('win', 'macos', or 'other')."""
+    """Return OS platform key matching download_options.json ('win10', 'win7', 'macos', or 'other')."""
+    override = (os.environ.get("FASTMCL_PLATFORM_KEY") or "").strip().lower()
+    if override:
+        return override
     if sys.platform == "win32" or os.name == "nt":
-        return "win"
+        return "win10" if get_true_windows_version()[0] >= 10 else "win7"
     if sys.platform == "darwin":
         return "macos"
     return "other"
+
+
+def _platform_lookup_order(plat):
+    p = str(plat or "").strip().lower()
+    if p in ("win10", "win11"):
+        return ("win10", "win11", "win", "win7", "other")
+    if p == "win7":
+        return ("win7", "win", "win10", "other")
+    if p == "win":
+        if get_true_windows_version()[0] >= 10:
+            return ("win", "win10", "win11", "win7", "other")
+        return ("win", "win7", "win10", "other")
+    if p == "macos":
+        return ("macos", "other")
+    return ("other", "macos", "win10", "win", "win7")
 
 
 def extract_download_option_names(download_options):
@@ -1078,7 +1135,7 @@ def extract_download_option_names(download_options):
         if not isinstance(val, (dict, list)):
             continue
         low = str(key).strip().lower()
-        if low in ("compiled", "source") and has_default and isinstance(val, dict) and any(k in val for k in ("win", "macos", "other")):
+        if low in ("compiled", "source") and has_default and isinstance(val, dict) and any(k in val for k in ALL_PLATFORM_KEYS):
             continue
         names.append(key)
     return names
@@ -1123,7 +1180,7 @@ def resolve_option_platform_data(opt_data, platform_key=None, build_type=None, a
         return empty
 
     selected_layer = opt_data
-    direct_plat_keys = {"win", "macos", "other"}
+    direct_plat_keys = set(ALL_PLATFORM_KEYS)
     variant_keys = [
         k for k, v in opt_data.items()
         if isinstance(v, dict) and str(k).strip().lower() not in direct_plat_keys
@@ -1154,12 +1211,11 @@ def resolve_option_platform_data(opt_data, platform_key=None, build_type=None, a
 
     target = selected_layer
     if any(k in selected_layer for k in direct_plat_keys):
-        target = selected_layer.get(plat)
-        if not isinstance(target, dict):
-            for fallback_k in ("other", "macos", "win"):
-                if isinstance(selected_layer.get(fallback_k), dict):
-                    target = selected_layer[fallback_k]
-                    break
+        target = None
+        for cand_k in _platform_lookup_order(plat):
+            if isinstance(selected_layer.get(cand_k), dict):
+                target = selected_layer[cand_k]
+                break
         if not isinstance(target, dict):
             return empty
 
@@ -1257,40 +1313,36 @@ def collect_options_plan(download_options, selected_opts=None, platform_key=None
 
 
 def load_updater_state(install_dir):
-    """Load updater state from `updater_config.json`, migrating any legacy block from `launcher_config.json`."""
+    """Load updater state from `launcher_config.json['updater']`, migrating any legacy `updater_config.json`."""
     cfg_path = os.path.join(install_dir, CONFIG_FILE)
     legacy_path = os.path.join(install_dir, LEGACY_UPDATER_CONFIG_FILE)
 
-    state_cfg = _load_json_dict(cfg_path)
-    if state_cfg:
-        state = dict(state_cfg)
-        state["channel"] = normalize_channel(state.get("channel"))
-        state["build_type"] = normalize_build_type(state.get("build_type"))
-        return state
+    launcher_cfg = _load_json_dict(cfg_path)
+    legacy_file_cfg = _load_json_dict(legacy_path) if os.path.isfile(legacy_path) else {}
 
-    launcher_cfg = _load_json_dict(legacy_path)
-    legacy_upd = launcher_cfg.get("updater")
-    if isinstance(legacy_upd, dict) and legacy_upd:
-        state = dict(legacy_upd)
-        state["channel"] = normalize_channel(state.get("channel"))
-        state["build_type"] = normalize_build_type(state.get("build_type"))
-        save_updater_state(
-            install_dir,
-            state.get("current_version", DEFAULT_LAUNCHER_VERSION),
-            state.get("selected_options", [DEFAULT_OPTION]),
-            channel=state.get("channel"),
-            build_type=state.get("build_type"),
-        )
-        return state
+    embedded_upd = launcher_cfg.get("updater") if isinstance(launcher_cfg.get("updater"), dict) else {}
+    flat_upd = {
+        k: launcher_cfg[k]
+        for k in ("current_version", "selected_options", "install_dir", "channel", "build_type")
+        if k in launcher_cfg
+    }
 
-    if any(k in launcher_cfg for k in ("current_version", "selected_options", "install_dir")):
-        state = {
-            "current_version": launcher_cfg.get("current_version"),
-            "selected_options": launcher_cfg.get("selected_options", [DEFAULT_OPTION]),
-            "install_dir": launcher_cfg.get("install_dir", install_dir),
-            "channel": normalize_channel(launcher_cfg.get("channel")),
-            "build_type": normalize_build_type(launcher_cfg.get("build_type")),
-        }
+    merged = {}
+    if flat_upd or legacy_file_cfg or embedded_upd:
+        merged = {**flat_upd, **legacy_file_cfg, **embedded_upd}
+
+    if not merged:
+        if os.path.exists(legacy_path):
+            try:
+                os.remove(legacy_path)
+            except OSError:
+                pass
+        return {}
+
+    state = dict(merged)
+    state["channel"] = normalize_channel(state.get("channel"))
+    state["build_type"] = normalize_build_type(state.get("build_type"))
+    if legacy_file_cfg or flat_upd or os.path.exists(legacy_path):
         save_updater_state(
             install_dir,
             state.get("current_version") or DEFAULT_LAUNCHER_VERSION,
@@ -1298,8 +1350,7 @@ def load_updater_state(install_dir):
             channel=state.get("channel"),
             build_type=state.get("build_type"),
         )
-        return state
-    return {}
+    return state
 
 
 def _write_json_atomic(path, payload):
@@ -1320,16 +1371,15 @@ def _write_json_atomic(path, payload):
 
 
 def save_updater_state(install_dir, current_version, selected_options, channel=None, build_type=None):
-    """Save updater state into `updater_config.json` without cluttering `launcher_config.json`."""
+    """Save updater state inside `launcher_config.json['updater']` and remove any legacy `updater_config.json`."""
     os.makedirs(install_dir, exist_ok=True)
     cfg_path = os.path.join(install_dir, CONFIG_FILE)
     legacy_path = os.path.join(install_dir, LEGACY_UPDATER_CONFIG_FILE)
 
-    prev_updater = _load_json_dict(cfg_path)
+    l_cfg = _load_json_dict(cfg_path)
+    prev_updater = dict(l_cfg.get("updater")) if isinstance(l_cfg.get("updater"), dict) else {}
     if not prev_updater and os.path.isfile(legacy_path):
-        l_cfg = _load_json_dict(legacy_path)
-        if isinstance(l_cfg.get("updater"), dict):
-            prev_updater = l_cfg["updater"]
+        prev_updater = _load_json_dict(legacy_path)
 
     eff_channel = normalize_channel(channel if channel is not None else prev_updater.get("channel"))
     eff_build_type = normalize_build_type(build_type if build_type is not None else prev_updater.get("build_type"))
@@ -1341,13 +1391,16 @@ def save_updater_state(install_dir, current_version, selected_options, channel=N
         "channel": eff_channel,
         "build_type": eff_build_type,
     }
-    _write_json_atomic(cfg_path, updater_data)
+    for flat_k in ("current_version", "selected_options", "install_dir", "channel", "build_type"):
+        l_cfg.pop(flat_k, None)
+    l_cfg["updater"] = updater_data
+    _write_json_atomic(cfg_path, l_cfg)
 
-    if os.path.isfile(legacy_path):
-        l_cfg = _load_json_dict(legacy_path)
-        if "updater" in l_cfg:
-            l_cfg.pop("updater", None)
-            _write_json_atomic(legacy_path, l_cfg)
+    if os.path.exists(legacy_path):
+        try:
+            os.remove(legacy_path)
+        except OSError:
+            pass
 
 
 def resolve_files_to_download(paths, tree_objects, ignore_files=None):
@@ -1376,24 +1429,6 @@ def _is_ignored_rel_path(rel_path, ignore_set):
     if not norm:
         return False
     return any(norm == ig or norm.startswith(ig + "/") for ig in ignore_set)
-
-
-def _prefers_win7_binary():
-    """Return True when the host/runtime should prefer Windows 7 (Python 3.8 + PyQt5) binaries."""
-    if os.name != "nt":
-        return False
-    if (os.environ.get("FASTMCL_WIN7") or "").strip() == "1":
-        return True
-    if sys.version_info < (3, 9):
-        return True
-    if getattr(sys, "frozen", False) and "-win7" in os.path.basename(sys.executable).lower():
-        return True
-    try:
-        if sys.getwindowsversion()[:2] < (10, 0):
-            return True
-    except Exception:
-        pass
-    return False
 
 
 def resolve_release_assets(
@@ -1490,33 +1525,7 @@ def resolve_release_assets(
         stem_low = os.path.splitext(base_low)[0]
 
         found_for_target = False
-        if plat == "win" and _prefers_win7_binary() and base_low.endswith(".exe") and "-win7" not in stem_low:
-            parent_rel = os.path.dirname(clean_target)
-            win7_names = {f"{stem_low}-win7.exe", f"{stem_low}-win7.exe.zip", f"{stem_low}-win7.zip"}
-            for asset in rel_list:
-                if not isinstance(asset, dict):
-                    continue
-                name = str(asset.get("name") or "").strip()
-                url = str(asset.get("browser_download_url") or asset.get("url") or "").strip()
-                if not name or not url:
-                    continue
-                name_low = name.lower()
-                if _is_ignored_rel_path(name_low, ignore_set):
-                    continue
-                if name_low in win7_names:
-                    win7_rel = f"{parent_rel}/{os.path.basename(name) if not name_low.endswith('.zip') else (os.path.splitext(os.path.basename(clean_target))[0] + '-Win7.exe')}".lstrip("/")
-                    _add_asset(
-                        name,
-                        url,
-                        size=asset.get("size"),
-                        target_path=win7_rel,
-                        extract_zip=name_low.endswith(".zip"),
-                        matched_targets=[raw_target],
-                    )
-                    found_for_target = True
-                    break
-
-        for asset in ([] if found_for_target else rel_list):
+        for asset in rel_list:
             if not isinstance(asset, dict):
                 continue
             name = str(asset.get("name") or "").strip()
@@ -1592,7 +1601,7 @@ def resolve_release_assets(
         if bt_low == "source":
             bundle_names.update({"src.zip", f"src-{plat}.zip", "fastmcl-src.zip"})
         else:
-            plat_aliases = [plat] + (["windows"] if plat == "win" else (["darwin", "mac"] if plat == "macos" else ["linux"]))
+            plat_aliases = [plat] + (["win", "windows"] if str(plat).startswith("win") else (["darwin", "mac"] if plat == "macos" else ["linux"]))
             for pa in plat_aliases:
                 bundle_names.update({f"fastmcl-{pa}.zip", f"fastmcl_{pa}.zip"})
             bundle_names.add("fastmcl.zip")
@@ -1905,28 +1914,133 @@ def schedule_self_deletion():
         print(f"Self-deletion error: {e}")
 
 
-# --- GUI Implementation (PyQt6 -> PyQt5 -> Tkinter Fallback) ---
+def get_non_empty_install_dir_entries(install_dir):
+    """Return existing files/folders in `install_dir` excluding this running installer and OS metadata."""
+    if not install_dir or not os.path.isdir(install_dir):
+        return []
+    self_path = _get_self_target_path()
+    self_base = os.path.basename(self_path).lower() if self_path else ""
+    ignored = {"desktop.ini", "thumbs.db", ".ds_store"}
+    if self_base:
+        ignored.add(self_base)
+        ignored.add(self_base + ".tmp")
+    entries = []
+    try:
+        for name in sorted(os.listdir(install_dir), key=lambda s: s.lower()):
+            if name.lower() in ignored:
+                continue
+            entries.append(name)
+    except OSError:
+        return []
+    return entries
+
+
+def _prompt_non_empty_folder_qt(QtWidgets, qt_ver, parent, install_dir, entries):
+    """Show non-empty folder error with Bypass button, followed by file-deletion confirmation warning."""
+    if not entries:
+        return True
+    preview = ", ".join(entries[:5]) + (f", ... (+{len(entries) - 5} more)" if len(entries) > 5 else "")
+    err_box = QtWidgets.QMessageBox(parent)
+    err_box.setIcon(QtWidgets.QMessageBox.Icon.Critical if qt_ver == 6 else QtWidgets.QMessageBox.Critical)
+    err_box.setWindowTitle("Folder Is Not Empty")
+    err_box.setText(
+        f"The installation folder is not empty:\n{install_dir}\n\n"
+        f"Found {len(entries)} existing file(s)/folder(s): {preview}\n\n"
+        "Please move the installer into an empty folder before installing, or click Bypass to install here anyway."
+    )
+    action_role = QtWidgets.QMessageBox.ButtonRole.ActionRole if qt_ver == 6 else QtWidgets.QMessageBox.ActionRole
+    cancel_std = QtWidgets.QMessageBox.StandardButton.Cancel if qt_ver == 6 else QtWidgets.QMessageBox.Cancel
+    bypass_btn = err_box.addButton("Bypass", action_role)
+    cancel_btn = err_box.addButton(cancel_std)
+    err_box.setDefaultButton(cancel_btn)
+    err_box.exec() if qt_ver == 6 else err_box.exec_()
+    if err_box.clickedButton() is not bypass_btn:
+        return False
+
+    yes_std = QtWidgets.QMessageBox.StandardButton.Yes if qt_ver == 6 else QtWidgets.QMessageBox.Yes
+    no_std = QtWidgets.QMessageBox.StandardButton.No if qt_ver == 6 else QtWidgets.QMessageBox.No
+    ans = QtWidgets.QMessageBox.warning(
+        parent,
+        "Warning — Files Could Be Deleted",
+        "When updating, all of your files could be deleted. Do you want to continue?",
+        yes_std | no_std,
+        no_std,
+    )
+    return ans == yes_std
+
+
+def _prompt_non_empty_folder_tk(tk, messagebox, parent, install_dir, entries):
+    """Tkinter fallback: non-empty folder error with Bypass button + second update deletion warning."""
+    if not entries:
+        return True
+    preview = ", ".join(entries[:5]) + (f", ... (+{len(entries) - 5} more)" if len(entries) > 5 else "")
+    choice = {"bypass": False}
+    dlg = tk.Toplevel(parent)
+    dlg.title("Folder Is Not Empty")
+    dlg.transient(parent)
+    dlg.grab_set()
+    dlg.resizable(False, False)
+    msg = (
+        f"The installation folder is not empty:\n{install_dir}\n\n"
+        f"Found {len(entries)} existing file(s)/folder(s): {preview}\n\n"
+        "Please move the installer into an empty folder before installing, or click Bypass to install here anyway."
+    )
+    tk.Label(dlg, text=msg, justify=tk.LEFT, wraplength=440, padx=16, pady=14).pack()
+    btn_row = tk.Frame(dlg, padx=16, pady=10)
+    btn_row.pack(fill=tk.X)
+
+    def _on_bypass():
+        choice["bypass"] = True
+        dlg.destroy()
+
+    tk.Button(btn_row, text="Cancel", width=10, command=dlg.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+    tk.Button(btn_row, text="Bypass", width=10, command=_on_bypass).pack(side=tk.RIGHT)
+    parent.wait_window(dlg)
+    if not choice["bypass"]:
+        return False
+    return bool(
+        messagebox.askyesno(
+            "Warning — Files Could Be Deleted",
+            "When updating, all of your files could be deleted. Do you want to continue?",
+            icon="warning",
+            parent=parent,
+        )
+    )
+
+
+# --- GUI Implementation (OS-aware PyQt6 / PyQt5 -> Tkinter Fallback) ---
 def run_installer_gui():
     ensure_system_certificates()
-    # Try importing PyQt6 first, then PyQt5
+    pref = (os.environ.get("FASTMCL_QT_API") or "").strip()
+    if pref == "5":
+        order = ("PyQt5", "PyQt6")
+    elif pref == "6":
+        order = ("PyQt6",)
+    elif os.name == "nt" and get_true_windows_version()[0] < 10:
+        order = ("PyQt5", "PyQt6")
+    else:
+        order = ("PyQt6", "PyQt5")
+
     QtModule = None
-    try:
-        from PyQt6 import QtCore, QtWidgets
-        QtModule = (QtCore, QtWidgets, 6)
-    except ImportError:
+    for pkg in order:
         try:
-            from PyQt5 import QtCore, QtWidgets
-            if QtWidgets.QApplication.instance() is None:
-                for _aname in ("AA_EnableHighDpiScaling", "AA_UseHighDpiPixmaps"):
-                    _attr = getattr(QtCore.Qt, _aname, None)
-                    if _attr is not None:
-                        try:
-                            QtCore.QCoreApplication.setAttribute(_attr, True)
-                        except Exception:
-                            pass
-            QtModule = (QtCore, QtWidgets, 5)
+            if pkg == "PyQt6":
+                from PyQt6 import QtCore, QtWidgets
+                QtModule = (QtCore, QtWidgets, 6)
+            else:
+                from PyQt5 import QtCore, QtWidgets
+                if QtWidgets.QApplication.instance() is None:
+                    for _aname in ("AA_EnableHighDpiScaling", "AA_UseHighDpiPixmaps"):
+                        _attr = getattr(QtCore.Qt, _aname, None)
+                        if _attr is not None:
+                            try:
+                                QtCore.QCoreApplication.setAttribute(_attr, True)
+                            except Exception:
+                                pass
+                QtModule = (QtCore, QtWidgets, 5)
+            break
         except ImportError:
-            QtModule = None
+            continue
 
     if QtModule:
         _run_qt_gui(QtModule)
@@ -2067,25 +2181,32 @@ def _find_system_python():
     return None
 
 
+def _configured_relaunch_paths(build_type, download_options=None):
+    opts = download_options if isinstance(download_options, dict) and download_options else _load_local_download_options()
+    if not isinstance(opts, dict) or not opts:
+        return []
+    plan = collect_options_plan_details(opts, build_type=build_type)
+    return [str(p) for p in (plan.get("paths") or []) if p and not str(p).endswith("/")]
+
+
 def _relaunch_installed_app(install_dir, relaunch_script=None, build_type=None, downloaded_assets=None):
-    """Launch installed application (compiled binary or setup script / launcher.py)."""
+    """Launch installed application using paths configured in download_options.json."""
     eff_build = normalize_build_type(build_type)
+    cfg_paths = _configured_relaunch_paths(eff_build)
     if eff_build == "compiled":
         candidates = []
         for asset in (downloaded_assets or []):
             tp = asset.get("target_path") or asset.get("name")
-            if tp:
+            if tp and tp not in candidates:
                 candidates.append(tp)
-        plat = get_platform_key()
-        if plat == "win":
-            if _prefers_win7_binary():
-                candidates.extend(["FastMCL-Win7.exe", os.path.join("FastMCL-Win7", "FastMCL-Win7.exe"), "FastMCL.exe", os.path.join("FastMCL", "FastMCL.exe")])
-            else:
-                candidates.extend(["FastMCL.exe", os.path.join("FastMCL", "FastMCL.exe"), "FastMCL-Win7.exe", os.path.join("FastMCL-Win7", "FastMCL-Win7.exe")])
-        elif plat == "macos":
-            candidates.append("FastMCL.app")
-        else:
-            candidates.extend(["FastMCL", "FastMCL.AppImage", os.path.join("FastMCL", "FastMCL")])
+        for cp in cfg_paths:
+            if cp not in candidates:
+                candidates.append(cp)
+            base_cp = os.path.basename(cp)
+            stem_cp = os.path.splitext(base_cp)[0]
+            sub_cand = os.path.join(stem_cp, base_cp)
+            if sub_cand not in candidates:
+                candidates.append(sub_cand)
 
         for rel_name in candidates:
             full = os.path.join(install_dir, rel_name.replace("/", os.sep))
@@ -2104,8 +2225,14 @@ def _relaunch_installed_app(install_dir, relaunch_script=None, build_type=None, 
 
     target_relaunch = relaunch_script
     if not target_relaunch:
+        for cp in cfg_paths:
+            low_cp = cp.lower()
+            if low_cp.endswith((".bat", ".command", ".sh")) and os.path.exists(os.path.join(install_dir, cp.replace("/", os.sep))):
+                target_relaunch = cp
+                break
+    if not target_relaunch:
         plat = get_platform_key()
-        if plat == "win":
+        if str(plat).startswith("win"):
             target_relaunch = "setup-start.bat"
         elif plat == "macos":
             target_relaunch = "setup-start.command"
@@ -2203,6 +2330,16 @@ def _run_qt_gui(QtModule):
         pass
 
     install_dir = _get_install_dir()
+    initial_non_empty = get_non_empty_install_dir_entries(install_dir)
+    bypassed_non_empty = False
+    if initial_non_empty:
+        root.withdraw()
+        if not _prompt_non_empty_folder_tk(tk, messagebox, root, install_dir, initial_non_empty):
+            root.destroy()
+            return
+        bypassed_non_empty = True
+        root.deiconify()
+
     saved_state = load_updater_state(install_dir)
     current_installed_ver = saved_state.get("current_version")
     init_channel = normalize_channel(saved_state.get("channel"))
@@ -2242,6 +2379,13 @@ def _run_qt_gui(QtModule):
         except Exception:
             pass
 
+    initial_non_empty = get_non_empty_install_dir_entries(install_dir)
+    bypassed_non_empty = False
+    if initial_non_empty:
+        if not _prompt_non_empty_folder_qt(QtWidgets, qt_ver, None, install_dir, initial_non_empty):
+            return
+        bypassed_non_empty = True
+
     splash = QtWidgets.QProgressDialog("Checking GitHub releases and options...", None, 0, 0)
     splash.setWindowTitle("FastMCL Installer")
     splash.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal if qt_ver == 6 else QtCore.Qt.ApplicationModal)
@@ -2272,6 +2416,7 @@ def _run_qt_gui(QtModule):
         "releases": meta["releases"],
         "target_tag": meta["target_tag"],
         "options": meta["options"],
+        "bypassed_non_empty": bypassed_non_empty,
     }
 
     win = QtWidgets.QWidget()
@@ -2654,6 +2799,13 @@ def _run_qt_gui(QtModule):
             )
             return
 
+        if not state.get("bypassed_non_empty"):
+            cur_entries = get_non_empty_install_dir_entries(install_dir)
+            if cur_entries:
+                if not _prompt_non_empty_folder_qt(QtWidgets, qt_ver, win, install_dir, cur_entries):
+                    return
+                state["bypassed_non_empty"] = True
+
         set_controls_enabled(False)
         pbar.setValue(0)
         _start_download_animation()
@@ -2740,6 +2892,16 @@ def _run_tkinter_gui():
             pass
 
     install_dir = _get_install_dir()
+    initial_non_empty = get_non_empty_install_dir_entries(install_dir)
+    bypassed_non_empty = False
+    if initial_non_empty:
+        root.withdraw()
+        if not _prompt_non_empty_folder_tk(tk, messagebox, root, install_dir, initial_non_empty):
+            root.destroy()
+            return
+        bypassed_non_empty = True
+        root.deiconify()
+
     saved_state = load_updater_state(install_dir)
     current_installed_ver = saved_state.get("current_version")
     init_channel = normalize_channel(saved_state.get("channel"))
@@ -2898,7 +3060,7 @@ def _run_tkinter_gui():
 
     check_vars = {}
     ver_map = {}
-    meta_state = {"releases": [], "options": {}}
+    meta_state = {"releases": [], "options": {}, "bypassed_non_empty": bypassed_non_empty}
     btn_install_ref = [None]
 
     def rebuild_tk_options(opts):
@@ -2993,6 +3155,13 @@ def _run_tkinter_gui():
         if is_version_ignored(chosen_tag, download_options=meta_state["options"]):
             messagebox.showerror("Blocked Version", f"Version {chosen_tag} is in Old Ignore versions and cannot be installed.")
             return
+
+        if not meta_state.get("bypassed_non_empty"):
+            cur_entries = get_non_empty_install_dir_entries(install_dir)
+            if cur_entries:
+                if not _prompt_non_empty_folder_tk(tk, messagebox, root, install_dir, cur_entries):
+                    return
+                meta_state["bypassed_non_empty"] = True
 
         set_tk_controls("disabled")
         pbar.config(mode="determinate", maximum=1000, value=0)

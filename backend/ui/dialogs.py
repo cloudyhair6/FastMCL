@@ -830,6 +830,36 @@ def _import_profile_entries_batch(
 
 
 
+def _fit_dialog_to_screen(
+    dlg: QDialog,
+    pref_w: int,
+    pref_h: int,
+    min_w: int = 560,
+    min_h: int = 420,
+) -> None:
+    """Clamp dialog minimum & initial dimensions safely inside the active monitor's work area."""
+    scr = None
+    try:
+        scr = dlg.screen()
+    except Exception:
+        scr = None
+    if scr is None:
+        scr = QApplication.primaryScreen()
+    if scr is None:
+        dlg.setMinimumSize(min_w, min_h)
+        dlg.resize(pref_w, pref_h)
+        return
+    avail = scr.availableGeometry()
+    max_w = max(480, avail.width() - 32)
+    max_h = max(360, avail.height() - 48)
+    eff_min_w = min(min_w, max_w)
+    eff_min_h = min(min_h, max_h)
+    eff_w = max(eff_min_w, min(pref_w, max_w))
+    eff_h = max(eff_min_h, min(pref_h, max_h))
+    dlg.setMinimumSize(eff_min_w, eff_min_h)
+    dlg.resize(eff_w, eff_h)
+
+
 class FirstTimeSetupDialog(QDialog):
     """
     Welcoming first-run setup & migration wizard for new players or users switching from
@@ -847,13 +877,12 @@ class FirstTimeSetupDialog(QDialog):
         self.skipped: bool = False
 
         self.setWindowTitle("Welcome to FastMCL — First-Time Setup")
-        self.setMinimumWidth(680)
-        self.setMinimumHeight(560)
+        _fit_dialog_to_screen(self, pref_w=720, pref_h=610, min_w=580, min_h=430)
         t = _theme_tokens()
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(12)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(8)
 
         # Header Hero
         hdr_card = QFrame()
@@ -861,11 +890,11 @@ class FirstTimeSetupDialog(QDialog):
             f"QFrame {{ background: {t['card']}; border: 1px solid {t['border']}; border-radius: 10px; }}"
         )
         hv = QHBoxLayout(hdr_card)
-        hv.setContentsMargins(14, 12, 14, 12)
-        hv.setSpacing(12)
+        hv.setContentsMargins(12, 8, 12, 8)
+        hv.setSpacing(10)
         icon_lbl = QLabel()
         dpr = _resolve_widget_dpr(icon_lbl)
-        px_sz = max(1, int(54 * dpr + 0.5))
+        px_sz = max(1, int(44 * dpr + 0.5))
         pix = QPixmap()
         for png_cand in (_root_dir / "images" / "icon" / "FastMCL-icon.png", Path(get_image_path("icon/FastMCL-icon.png"))):
             if png_cand.exists():
@@ -882,16 +911,16 @@ class FirstTimeSetupDialog(QDialog):
             icon_lbl.setPixmap(pix)
         hv.addWidget(icon_lbl)
         txt_col = QVBoxLayout()
-        txt_col.setSpacing(3)
+        txt_col.setSpacing(2)
         title_lbl = QLabel("Welcome to FastMCL!")
-        title_lbl.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
+        title_lbl.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
         title_lbl.setStyleSheet(f"color: {t['text']}; border: none;")
         sub_lbl = QLabel(
             "Choose how you'd like to get started: create a clean new profile in seconds, "
             "or bring over your worlds, mods, resource packs & instances from the Official Launcher, CurseForge, Modrinth, or Prism."
         )
         sub_lbl.setWordWrap(True)
-        sub_lbl.setStyleSheet(f"color: {t['muted']}; font-size: 12px; border: none;")
+        sub_lbl.setStyleSheet(f"color: {t['muted']}; font-size: 11px; border: none;")
         txt_col.addWidget(title_lbl)
         txt_col.addWidget(sub_lbl)
         hv.addLayout(txt_col, stretch=1)
@@ -899,13 +928,13 @@ class FirstTimeSetupDialog(QDialog):
 
         # Path Choice Cards (Start Fresh vs Import)
         choice_row = QHBoxLayout()
-        choice_row.setSpacing(10)
+        choice_row.setSpacing(8)
         self.choice_fresh_btn = QPushButton("✨  Start Fresh\nCreate a clean new Minecraft profile")
         self.choice_fresh_btn.setCheckable(True)
         self.choice_import_btn = QPushButton("📦  Import From Another Launcher / Folder\nCurseForge, Modrinth, Official .minecraft, Prism, or backup")
         self.choice_import_btn.setCheckable(True)
         for b in (self.choice_fresh_btn, self.choice_import_btn):
-            b.setMinimumHeight(60)
+            b.setMinimumHeight(48)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
         self.choice_group = QButtonGroup(self)
         self.choice_group.setExclusive(True)
@@ -985,9 +1014,9 @@ class FirstTimeSetupDialog(QDialog):
 
         det_box = QGroupBox("Detected Minecraft Launchers && Modpacks on This Computer")
         dv = QVBoxLayout(det_box)
-        dv.setSpacing(6)
+        dv.setSpacing(5)
         self.detected_list = GroupedInstallationsTree()
-        self.detected_list.setMinimumHeight(180)
+        self.detected_list.setMinimumHeight(120)
         det_hdr, self.detect_summary_lbl, self.select_all_detected_cb, self._setup_expand_btn, self._setup_collapse_btn, _ = _build_grouped_picker_controls(
             "Scanning standard Official, CurseForge, Modrinth, Prism, ATLauncher & GDLauncher folders...",
             self.detected_list,
@@ -1037,7 +1066,14 @@ class FirstTimeSetupDialog(QDialog):
         ip_v.addWidget(cust_box)
         self.stack.addWidget(imp_page)
 
-        root.addWidget(self.stack, stretch=1)
+        self._body_scroll = QScrollArea()
+        self._body_scroll.setWidgetResizable(True)
+        self._body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        _enable_smooth_scroll(self._body_scroll)
+        self._body_scroll.setWidget(self.stack)
+        root.addWidget(self._body_scroll, stretch=1)
 
         # Bottom actions
         footer = QHBoxLayout()
@@ -1272,8 +1308,7 @@ class AddProfileDialog(QDialog):
         self.created_profile_name = None
 
         self.setWindowTitle("Add or Import Profile")
-        self.setMinimumSize(720, 620)
-        self.resize(760, 700)
+        _fit_dialog_to_screen(self, pref_w=740, pref_h=640, min_w=600, min_h=440)
 
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(14, 12, 14, 12)

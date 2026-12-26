@@ -1,7 +1,7 @@
 {
     "Minecraft Launcher for PC": {
         "source": {
-            "win": {
+            "win10": {
                 "Download From": "source",
                 "Files": [
                     "setup-start.bat",
@@ -17,7 +17,26 @@
                     "dist/",
                     "minecraft_downloads/",
                     "launcher_config.json",
-                    "updater_config.json",
+                    "compiler_config.json"
+                ],
+                "Message": "Run the setup-start.bat file first, it will tell you what to do next!"
+            },
+            "win7": {
+                "Download From": "source",
+                "Files": [
+                    "setup-start.bat",
+                    "launcher.py",
+                    "backend/requirements.txt",
+                    "backend/",
+                    "images/"
+                ],
+                "Update Ignore Files": [
+                    ".cache/",
+                    "__pycache__/",
+                    "build/",
+                    "dist/",
+                    "minecraft_downloads/",
+                    "launcher_config.json",
                     "compiler_config.json"
                 ],
                 "Message": "Run the setup-start.bat file first, it will tell you what to do next!"
@@ -39,7 +58,6 @@
                     "dist/",
                     "minecraft_downloads/",
                     "launcher_config.json",
-                    "updater_config.json",
                     "compiler_config.json"
                 ],
                 "Message": "Run the setup-start.command file first, it will tell you what to do next!"
@@ -62,14 +80,13 @@
                     "dist/",
                     "minecraft_downloads/",
                     "launcher_config.json",
-                    "updater_config.json",
                     "compiler_config.json"
                 ],
                 "Message": "Run either the setup-start.sh or setup-start.command (optimised for macos) or run the setup-start.bat (optimised for windows)!"
             }
         },
         "compiled": {
-            "win": {
+            "win10": {
                 "Download From": "releases",
                 "Files": [
                     "FastMCL.exe"
@@ -81,10 +98,25 @@
                     "dist/",
                     "minecraft_downloads/",
                     "launcher_config.json",
-                    "updater_config.json",
                     "compiler_config.json"
                 ],
                 "Message": "Run the FastMCL.exe file first, it will tell you what to do next!"
+            },
+            "win7": {
+                "Download From": "releases",
+                "Files": [
+                    "FastMCL-Win7.exe"
+                ],
+                "Update Ignore Files": [
+                    ".cache/",
+                    "__pycache__/",
+                    "build/",
+                    "dist/",
+                    "minecraft_downloads/",
+                    "launcher_config.json",
+                    "compiler_config.json"
+                ],
+                "Message": "Run the FastMCL-Win7.exe file first, it will tell you what to do next!"
             },
             "macos": {
                 "Download From": "releases",
@@ -98,7 +130,6 @@
                     "dist/",
                     "minecraft_downloads/",
                     "launcher_config.json",
-                    "updater_config.json",
                     "compiler_config.json"
                 ],
                 "Message": "Run the FastMCL.app file first, it will tell you what to do next!"
@@ -121,7 +152,6 @@
                     "dist/",
                     "minecraft_downloads/",
                     "launcher_config.json",
-                    "updater_config.json",
                     "compiler_config.json"
                 ],
                 "Message": "Run either the setup-start.sh or FastMCL.app (optimised for macos) or run the FastMCL.exe (optimised for windows)!"

@@ -19,9 +19,52 @@ Qt = None
 _PREF = (os.environ.get("FASTMCL_QT_API") or "").strip()
 
 
+def get_true_windows_version() -> tuple[int, int, int]:
+    """Return un-shimmed ``(major, minor, build)`` Windows version via ``RtlGetVersion``."""
+    override = (os.environ.get("FASTMCL_WIN_VER") or "").strip()
+    if override:
+        parts = [int(x) for x in override.split(".") if x.strip().isdigit()]
+        while len(parts) < 3:
+            parts.append(0)
+        return (parts[0], parts[1], parts[2])
+    if sys.platform != "win32":
+        return (0, 0, 0)
+    try:
+        import ctypes
+
+        class _OSVERSIONINFOW(ctypes.Structure):
+            _fields_ = [
+                ("dwOSVersionInfoSize", ctypes.c_ulong),
+                ("dwMajorVersion", ctypes.c_ulong),
+                ("dwMinorVersion", ctypes.c_ulong),
+                ("dwBuildNumber", ctypes.c_ulong),
+                ("dwPlatformId", ctypes.c_ulong),
+                ("szCSDVersion", ctypes.c_wchar * 128),
+            ]
+
+        info = _OSVERSIONINFOW()
+        info.dwOSVersionInfoSize = ctypes.sizeof(_OSVERSIONINFOW)
+        if ctypes.windll.ntdll.RtlGetVersion(ctypes.byref(info)) == 0 and info.dwMajorVersion > 0:
+            return (int(info.dwMajorVersion), int(info.dwMinorVersion), int(info.dwBuildNumber))
+    except Exception:
+        pass
+    try:
+        wv = sys.getwindowsversion()
+        return (int(wv.major), int(wv.minor), int(wv.build))
+    except Exception:
+        return (10, 0, 0)
+
+
 def _load_qt():
     global QT_API, QT_PKG_NAME, QtCore, QtGui, QtWidgets, Qt
-    order = ("PyQt5", "PyQt6") if _PREF == "5" else (("PyQt6",) if _PREF == "6" else ("PyQt6", "PyQt5"))
+    if _PREF == "5":
+        order = ("PyQt5", "PyQt6")
+    elif _PREF == "6":
+        order = ("PyQt6",)
+    elif sys.platform == "win32" and get_true_windows_version()[0] < 10:
+        order = ("PyQt5", "PyQt6")
+    else:
+        order = ("PyQt6", "PyQt5")
     last_err = None
     for pkg in order:
         try:
@@ -80,11 +123,8 @@ def supports_windows_wam() -> bool:
     """Return True only on Windows 10+ where WAM broker + pymsalruntime are available."""
     if sys.platform != "win32":
         return False
-    try:
-        if sys.getwindowsversion().major < 10:
-            return False
-    except Exception:
-        pass
+    if get_true_windows_version()[0] < 10:
+        return False
     try:
         import importlib.util
         return importlib.util.find_spec("pymsalruntime") is not None

@@ -6,6 +6,7 @@ when run with no arguments, or CLI with --no-gui / flags).
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -30,6 +31,20 @@ from backend.compiler_common import (  # noqa: E402
 )
 
 
+def _is_python38_interpreter(python_exe: str) -> bool:
+    if os.path.normcase(os.path.abspath(python_exe)) == os.path.normcase(os.path.abspath(sys.executable)):
+        return sys.version_info < (3, 9)
+    try:
+        chk = subprocess.run(
+            [python_exe, "-c", "import sys; raise SystemExit(0 if sys.version_info < (3, 9) else 1)"],
+            capture_output=True,
+            timeout=3,
+        )
+        return chk.returncode == 0
+    except Exception:
+        return "38" in os.path.basename(os.path.dirname(python_exe)).lower()
+
+
 def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
     meta = meta or default_metadata_for("installer")
 
@@ -39,8 +54,8 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         else:
             print(msg, flush=True)
 
-    target_win7 = bool(getattr(meta, "target_win7", False) and sys.platform == "win32")
     build_py = resolve_build_python(meta)
+    use_pyqt5 = bool(sys.platform == "win32" and _is_python38_interpreter(build_py))
     ensure_build_dependencies(force_install=meta.install_reqs, log_cb=log_cb, python_exe=build_py)
 
     if meta.update_source_version or meta.sync_default_channel:
@@ -52,13 +67,20 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
             log_cb=log_cb,
         )
 
-    exe_name = "FastMCL-Installer-Win7" if target_win7 else "FastMCL-Installer"
+    exe_name = "FastMCL-Installer"
     spec_dir, pyi_work_dir = prepare_pyinstaller_work_dir(
-        "installer-win7" if target_win7 else "installer",
+        "installer-universal" if use_pyqt5 else "installer",
         clean=meta.clean,
     )
     out_dir = Path(meta.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        stale_win7 = out_dir / "FastMCL-Installer-Win7.exe"
+        if stale_win7.is_file():
+            try:
+                stale_win7.unlink()
+            except OSError:
+                pass
 
     use_onedir = meta.onedir or (sys.platform == "darwin")
     spec_args = [
@@ -93,8 +115,8 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
 
     spec_args.extend(["--collect-data", "certifi"])
 
-    qt_prefix = "PyQt5" if target_win7 else "PyQt6"
-    qt_other = "PyQt6" if target_win7 else "PyQt5"
+    qt_prefix = "PyQt5" if use_pyqt5 else "PyQt6"
+    qt_other = "PyQt6" if use_pyqt5 else "PyQt5"
     for hi in (
         "certifi",
         qt_prefix,
@@ -102,7 +124,7 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
         f"{qt_prefix}.QtGui",
         f"{qt_prefix}.QtWidgets",
         f"{qt_prefix}.QtSvg",
-        *([f"{qt_prefix}.sip"] if target_win7 else []),
+        *([f"{qt_prefix}.sip"] if use_pyqt5 else []),
     ):
         spec_args.extend(["--hidden-import", hi])
 
@@ -153,7 +175,8 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
 
     spec_args.append(str(ROOT_DIR / "installer.py"))
 
-    log(f"[*] Building {exe_name} ({meta.version}, {'Pre-release' if meta.is_prerelease else 'Stable'})...")
+    compat_note = "Universal Windows 7-11 (Python 3.8 + PyQt5)" if use_pyqt5 else ("Windows 10/11 (PyQt6)" if sys.platform == "win32" else sys.platform)
+    log(f"[*] Building {exe_name} [{compat_note}] ({meta.version}, {'Pre-release' if meta.is_prerelease else 'Stable'})...")
     build_with_pruned_spec(
         "installer",
         spec_args,

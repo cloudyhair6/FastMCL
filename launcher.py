@@ -350,32 +350,37 @@ class LauncherGUI(QMainWindow):
 
         self.play_tab_widget = QWidget()
         play_tab_layout = QVBoxLayout(self.play_tab_widget)
-        play_tab_layout.setContentsMargins(4, 2, 4, 2)
-        play_tab_layout.setSpacing(4)
+        play_tab_layout.setContentsMargins(0, 0, 0, 0)
+        play_tab_layout.setSpacing(0)
 
-        # Collapsible Top Banner toolbar (3D skin preview, Change Skin/Cape, Xbox/MC info & Locator Bar)
+        # Scrollable Play tab viewport so controls never go off-screen on compact or high-DPI displays
+        self.play_scroll_area = QScrollArea()
+        self.play_scroll_area.setWidgetResizable(True)
+        self.play_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.play_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.play_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        _enable_smooth_scroll(self.play_scroll_area)
+        play_tab_layout.addWidget(self.play_scroll_area, stretch=1)
+
+        # Collapsible Top Banner toggle container (embedded inline in main toolbar to save vertical space)
         self.layout_toggle_bar = QWidget()
         lt_h = QHBoxLayout(self.layout_toggle_bar)
-        lt_h.setContentsMargins(2, 0, 2, 0)
-        lt_h.setSpacing(6)
+        lt_h.setContentsMargins(0, 0, 0, 0)
+        lt_h.setSpacing(0)
 
         self.toggle_banner_btn = QPushButton("▲ Hide Profile && 3D Banner")
         self.toggle_banner_btn.setCheckable(True)
         self.toggle_banner_btn.setChecked(True)
         self.toggle_banner_btn.setToolTip("Collapse or expand the top bar (3D skin model, Change Skin/Cape, Xbox/MC info & Locator Bar)")
         self.toggle_banner_btn.clicked.connect(lambda checked: self.set_banner_collapsed(not checked))
-
-        lt_h.addStretch()
         lt_h.addWidget(self.toggle_banner_btn)
-        lt_h.addStretch()
-        play_tab_layout.addWidget(self.layout_toggle_bar)
 
         # --- CENTER PLAY TAB CONTENT ---
         self.center_panel = QWidget()
         self.center_layout = QVBoxLayout(self.center_panel)
         self.center_layout.setContentsMargins(8, 4, 8, 4)
         self.center_layout.setSpacing(6)
-        play_tab_layout.addWidget(self.center_panel, stretch=1)
+        self.play_scroll_area.setWidget(self.center_panel)
 
         # Collapsible Top Profile Banner Area (3D model, skin button, Personalisation, MC/Xbox profile & Locator Bar)
         self.top_banner_wrapper = QWidget()
@@ -455,6 +460,7 @@ class LauncherGUI(QMainWindow):
         self.top_layout.addWidget(self.options_btn)
         self.top_layout.addWidget(self.dirs_btn)
         self.top_layout.addWidget(self.shortcut_btn)
+        self.top_layout.addWidget(self.layout_toggle_bar)
         self.top_layout.addStretch()
         self.top_layout.addWidget(self.login_btn)
         self.top_layout.addWidget(self.switch_account_btn)
@@ -528,6 +534,7 @@ class LauncherGUI(QMainWindow):
         pq_btns.addStretch()
         pq_btns.addWidget(self.play_browse_versions_btn)
         pq_v.addLayout(pq_btns)
+        self.play_queue_group.setVisible(False)
         self.center_layout.addWidget(self.play_queue_group)
 
         # Defer duplicate card rebuilds during construction until single apply_theme() pass
@@ -571,7 +578,7 @@ class LauncherGUI(QMainWindow):
         self.center_layout.addWidget(self.pop_log_btn, alignment=Qt.AlignmentFlag.AlignRight)
         self.center_layout.addWidget(self.results_text, stretch=1000)
 
-        # Status Label
+        # Status Label & Warning Label (grouped cleanly inside play_launch_card)
         initial_status = (
             "Preparing shortcut launch..."
             if self._shortcut_launch_pending
@@ -579,14 +586,14 @@ class LauncherGUI(QMainWindow):
         )
         self.status_label = QLabel(initial_status)
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self.status_label.setMinimumWidth(660) # Forces center pane width >= 660
-        self.center_layout.addWidget(self.status_label)
-        
+        self.status_label.setWordWrap(True)
+        self.status_label.setMinimumWidth(0)
+
         self.warning_label = QLabel("Warning: This specific version will not automatically update.")
         self.warning_label.setStyleSheet("color: #cc8800; font-style: italic;")
         self.warning_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.warning_label.setWordWrap(True)
         self.warning_label.setVisible(False)
-        self.center_layout.addWidget(self.warning_label)
 
         # Play Button and Stop Button Layout (placed cleanly inside play_launch_card!)
         self.action_layout = QHBoxLayout()
@@ -607,8 +614,12 @@ class LauncherGUI(QMainWindow):
         self.action_layout.addWidget(self.stop_button, stretch=1)
         if hasattr(self, "_play_launch_card_layout"):
             self._play_launch_card_layout.addLayout(self.action_layout)
+            self._play_launch_card_layout.addWidget(self.status_label)
+            self._play_launch_card_layout.addWidget(self.warning_label)
         else:
             self.center_layout.addLayout(self.action_layout)
+            self.center_layout.addWidget(self.status_label)
+            self.center_layout.addWidget(self.warning_label)
 
         # Running Minecraft Instances section (shown when >1 instance is running)
         self.instances_group = QGroupBox("Running Minecraft Instances")
@@ -618,11 +629,11 @@ class LauncherGUI(QMainWindow):
         self.instances_group.setVisible(False)
         self.center_layout.addWidget(self.instances_group)
         
-        # Dummy widget to enforce minimum center pane width of 660
+        # Responsive minimum width guard + flexible trailing stretch
         self.dummy_width_widget = QWidget()
-        self.dummy_width_widget.setFixedSize(660, 0)
+        self.dummy_width_widget.setFixedSize(520, 0)
         self.center_layout.addWidget(self.dummy_width_widget)
-        self.center_layout.insertStretch(self.center_layout.indexOf(self.status_label), 1)
+        self.center_layout.addStretch(1)
 
         # Add Play tab upfront and construct Profiles & Content lazily on first switch/access
         self._profiles_tab_widget = None
@@ -2625,9 +2636,13 @@ class LauncherGUI(QMainWindow):
         if hasattr(self, "layout_toggle_bar"):
             self.layout_toggle_bar.setVisible(has_banner)
         if hasattr(self, "top_banner_wrapper"):
-            if not has_banner or collapsed:
+            show_banner = bool(has_banner and not collapsed)
+            if not show_banner:
                 self.top_banner_wrapper.setMinimumHeight(0)
-            self.top_banner_wrapper.setVisible(not collapsed)
+                self.top_banner_wrapper.setMaximumHeight(0)
+            else:
+                self.top_banner_wrapper.setMaximumHeight(16777215)
+            self.top_banner_wrapper.setVisible(show_banner)
 
     def _lock_banner_minimum(self):
         """Stop the profile banner from being squashed below its natural size when expanded."""
@@ -2820,14 +2835,50 @@ class LauncherGUI(QMainWindow):
         except Exception:
             pass
 
+    def _available_screen_window_budget(self):
+        """Return `(max_w, max_h, avail_rect)` clamped safely inside the active monitor's work area."""
+        scr = None
+        try:
+            scr = self.screen()
+        except Exception:
+            scr = None
+        if scr is None:
+            scr = QApplication.primaryScreen()
+        if scr is None:
+            return 1600, 960, None
+        avail = scr.availableGeometry()
+        max_w = max(520, avail.width() - 24)
+        max_h = max(380, avail.height() - 48)
+        return max_w, max_h, avail
+
+    def _keep_window_within_screen(self, avail) -> None:
+        if avail is None:
+            return
+        try:
+            fg = self.frameGeometry()
+            nx = self.x()
+            ny = self.y()
+            if fg.right() > avail.right():
+                nx = max(avail.left() + 4, avail.right() - fg.width())
+            if fg.bottom() > avail.bottom():
+                ny = max(avail.top() + 4, avail.bottom() - fg.height())
+            if nx < avail.left():
+                nx = avail.left() + 4
+            if ny < avail.top():
+                ny = avail.top() + 4
+            if nx != self.x() or ny != self.y():
+                self.move(nx, ny)
+        except Exception:
+            pass
+
     def _compute_layout_minimums(self):
-        """Return (min_w, min_h, hint) reflecting active tab & top banner collapse state."""
+        """Return (min_w, min_h, hint) reflecting active tab, banner collapse state, and screen bounds."""
         on_profiles_tab = bool(hasattr(self, "main_tabs") and self.main_tabs.currentIndex() == 1)
         if self._has_profiles_tab():
             pol = QSizePolicy.Policy.Preferred if on_profiles_tab else QSizePolicy.Policy.Ignored
             self._profiles_tab_widget.setSizePolicy(pol, pol)
 
-        for w_name in ("top_banner_wrapper", "center_panel", "play_tab_widget", "_profiles_tab_widget", "main_tabs", "central_widget"):
+        for w_name in ("top_banner_wrapper", "center_panel", "play_scroll_area", "play_tab_widget", "_profiles_tab_widget", "main_tabs", "central_widget"):
             w = getattr(self, w_name, None)
             if w is not None:
                 w.updateGeometry()
@@ -2837,27 +2888,33 @@ class LauncherGUI(QMainWindow):
         self.layout.invalidate()
         self.layout.activate()
         mhint = self.central_widget.minimumSizeHint()
+        max_w, max_h, _avail = self._available_screen_window_budget()
 
         if on_profiles_tab:
-            min_w = max(920, mhint.width())
-            min_h = max(640, min(mhint.height(), 800))
-            return min_w, min_h, mhint
+            min_w = min(max_w, max(820, mhint.width()))
+            min_h = min(max_h, max(560, min(mhint.height(), 760)))
+            target_hint = QtCore.QSize(min(max_w, max(920, mhint.width())), min(max_h, max(min_h, min(mhint.height(), 800))))
+            return min_w, min_h, target_hint
 
-        play_hint = self.play_tab_widget.minimumSizeHint() if hasattr(self, "play_tab_widget") else mhint
+        center_hint = self.center_panel.minimumSizeHint() if hasattr(self, "center_panel") else mhint
+        play_tab_hint = self.play_tab_widget.minimumSizeHint() if hasattr(self, "play_tab_widget") else mhint
+        chrome_h = max(72, mhint.height() - play_tab_hint.height())
         banner_effectively_hidden = (not self._has_active_banner()) or bool(getattr(self, "_banner_collapsed", False))
-        base_min_h = 300 if banner_effectively_hidden else 560
-        min_w = max(695, play_hint.width(), mhint.width())
+
+        raw_w = max(640, center_hint.width() + 40, mhint.width())
         if banner_effectively_hidden and not self.results_text.isVisible():
-            min_h = max(base_min_h, min(mhint.height(), 450))
+            raw_h = max(290, min(center_hint.height() + chrome_h, 430))
         else:
-            # Never clamp below actual expanded profile + 3D banner + locator bar minimum height
-            min_h = max(base_min_h, mhint.height(), play_hint.height() + 30)
-        return min_w, min_h, play_hint
+            raw_h = max(500, center_hint.height() + chrome_h)
+
+        min_w = min(max_w, raw_w)
+        min_h = min(max_h, raw_h)
+        return min_w, min_h, QtCore.QSize(min_w, min_h)
 
     def update_window_size(self, shrink_to_fit: bool = False):
         # Use SetDefaultConstraint so manual dynamic setMinimumSize values aren't pinned to stale expanded hints.
         self.layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetDefaultConstraint)
-        self.layout.setContentsMargins(16, 12, 16, 12)
+        self.layout.setContentsMargins(14, 10, 14, 10)
         if not hasattr(self, 'dummy_width_widget'):
             return  # UI still being constructed
         console_shown = self.results_text.isVisible()
@@ -2865,17 +2922,21 @@ class LauncherGUI(QMainWindow):
         self.setMaximumHeight(16777215)
         self._sync_banner_visibility_and_toggle()
         self._lock_banner_minimum()
+        max_w, max_h, avail = self._available_screen_window_budget()
         min_w, min_h, mhint = self._compute_layout_minimums()
         self.setMinimumSize(min_w, min_h)
         if shrink_to_fit:
             self._pending_shrink_fit = True
-            target_w = min_w
-            target_h = max(min_h, mhint.height())
+            target_w = min(max_w, min_w)
+            target_h = min(max_h, max(min_h, mhint.height()))
             self.resize(target_w, target_h)
         else:
-            self.resize(max(self.width(), min_w), max(self.height(), mhint.height()))
+            target_w = min(max_w, max(self.width(), min_w))
+            target_h = min(max_h, max(self.height(), mhint.height()))
+            self.resize(target_w, target_h)
+        self._keep_window_within_screen(avail)
 
-        # Re-measure once banner/tabs settle while preserving collapsed dimensions
+        # Re-measure once banner/tabs settle while preserving collapsed dimensions & screen bounds
         if not getattr(self, "_min_remeasure_pending", False):
             self._min_remeasure_pending = True
 
@@ -2886,12 +2947,14 @@ class LauncherGUI(QMainWindow):
                 try:
                     self._sync_banner_visibility_and_toggle()
                     self._lock_banner_minimum()
+                    mx_w, mx_h, av = self._available_screen_window_budget()
                     mw, mh, h = self._compute_layout_minimums()
                     self.setMinimumSize(mw, mh)
                     if do_shrink:
-                        self.resize(mw, max(mh, h.height()))
+                        self.resize(min(mx_w, mw), min(mx_h, max(mh, h.height())))
                     else:
-                        self.resize(max(self.width(), mw), max(self.height(), h.height()))
+                        self.resize(min(mx_w, max(self.width(), mw)), min(mx_h, max(self.height(), h.height())))
+                    self._keep_window_within_screen(av)
                 except RuntimeError:
                     pass
             QTimer.singleShot(400, _again)
@@ -3234,16 +3297,21 @@ class LauncherGUI(QMainWindow):
         if not hasattr(self, "play_install_queue_tree"):
             return
         t = self.play_install_queue_tree
+        was_vis = self.play_queue_group.isVisible() if hasattr(self, "play_queue_group") else False
         t.blockSignals(True)
         try:
             t.clear()
             items = get_pending_install_queue()
+            if hasattr(self, "play_queue_group"):
+                self.play_queue_group.setVisible(bool(items))
             if not items:
                 empty_it = QTreeWidgetItem(["No versions queued yet — add/modify items in Profiles & Directories -> Versions.", "", ""])
                 empty_it.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 empty_it.setData(0, Qt.ItemDataRole.UserRole, None)
                 t.addTopLevelItem(empty_it)
                 self.update_ui_state()
+                if was_vis:
+                    self.update_window_size(shrink_to_fit=True)
                 return
             for item in items:
                 lbl = str(item.get("label") or f"{item.get('profile', 'Default')}: {item.get('mc_version', '')}")
@@ -3263,6 +3331,8 @@ class LauncherGUI(QMainWindow):
         if t.topLevelItemCount() > 0 and t.currentItem() is None:
             t.setCurrentItem(t.topLevelItem(0))
         self.update_ui_state()
+        if not was_vis:
+            self.update_window_size()
 
     def _on_play_queue_item_changed(self, item: QTreeWidgetItem, column: int):
         if item is None or item.data(0, Qt.ItemDataRole.UserRole) is None:
@@ -4772,9 +4842,15 @@ class LauncherGUI(QMainWindow):
                 self._profile_cache[active_id] = p
             self.web_profile = self._profile_cache[active_id]
 
-        from ms_accounts import build_webauthn_js_hook
+        from ms_accounts import build_webauthn_js_hook, supports_webauthn_in_qt
+        _webauthn_supported = supports_webauthn_in_qt(QWebEnginePage)
         script = QWebEngineScript()
-        script.setSourceCode(build_webauthn_js_hook(auto_fallback_ms=3500 if os.name != "nt" else 0))
+        script.setSourceCode(
+            build_webauthn_js_hook(
+                auto_fallback_ms=(3500 if (os.name != "nt" or not _webauthn_supported) else 0),
+                disable_webauthn=(not _webauthn_supported),
+            )
+        )
         script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
         script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
         script.setRunsOnSubFrames(True)
@@ -4803,7 +4879,7 @@ class LauncherGUI(QMainWindow):
                     btn = getattr(self.parent_gui, "browser_use_pwd_btn", None)
                     if btn:
                         btn.setVisible(True)
-                    if os.name == "nt":
+                    if self.parent_gui._has_native_windows_webauthn(self):
                         self.parent_gui._set_webauthn_loading(js_active=True)
                     else:
                         self.parent_gui._set_browser_helper_notice(
@@ -4815,7 +4891,7 @@ class LauncherGUI(QMainWindow):
                     btn = getattr(self.parent_gui, "browser_use_pwd_btn", None)
                     if btn:
                         btn.setVisible(False)
-                    if os.name == "nt":
+                    if self.parent_gui._has_native_windows_webauthn(self):
                         self.parent_gui._webauthn_completed = True
                         self.parent_gui._set_webauthn_loading(js_active=True)
                         _safe_widget_delay(self.parent_gui, 6000, self.parent_gui._clear_stuck_webauthn_loading)
@@ -4826,7 +4902,7 @@ class LauncherGUI(QMainWindow):
                         btn.setVisible(False)
                     self.parent_gui._webauthn_completed = False
                     self.parent_gui._set_webauthn_loading(js_active=False)
-                    if os.name != "nt":
+                    if not self.parent_gui._has_native_windows_webauthn(self) or message == "AGY_WEBAUTHN_AUTO_FALLBACK":
                         self.parent_gui._set_browser_helper_notice(
                             "Passkey couldn't open in the embedded window. Choose 'Other ways to sign in' / Password below, or click 'Open in Default Browser'.",
                             warning=True,
@@ -4835,6 +4911,13 @@ class LauncherGUI(QMainWindow):
                 super().javaScriptConsoleMessage(level, message, lineNumber, sourceID)
                 
         self.web_page = LoginWebPage(self.web_profile, self)
+        try:
+            for existing_ps in list(self.web_page.scripts().toList()):
+                if existing_ps.name() in ("webauthn_hook", "webauthn_hook_v2"):
+                    self.web_page.scripts().remove(existing_ps)
+            self.web_page.scripts().insert(script)
+        except Exception:
+            pass
         try:
             from ms_accounts import attach_webauthn_ux_handler
             attach_webauthn_ux_handler(
@@ -4858,20 +4941,35 @@ class LauncherGUI(QMainWindow):
         self.browser.loadFinished.connect(self.on_browser_load_finished)
         self.browser.urlChanged.connect(self.on_browser_url_changed)
 
-        if os.name == "nt":
-            # Poll for native Windows Security (WebAuthn / Passkey / Security Key) modal dialog
+        if self._has_native_windows_webauthn(self.web_page):
+            # Poll for native Windows Security (WebAuthn / Passkey / Security Key) modal dialog on Windows 10+
             self._webauthn_poll_timer = QTimer(self.browser_window)
             self._webauthn_poll_timer.setInterval(120)
             self._webauthn_poll_timer.timeout.connect(self._poll_windows_webauthn_dialog)
             self._webauthn_poll_timer.start()
         else:
             self._webauthn_poll_timer = None
+            if os.name == "nt":
+                self._set_browser_helper_notice(
+                    "Passkeys aren't supported in the legacy Windows 7 browser. Sign in with your password / email code below, or click 'Open in Default Browser'.",
+                    warning=False,
+                )
 
         self.browser_window.setCentralWidget(self.browser_central)
         self.loading_widget.show()
         self.loading_widget.raise_()
         _safe_widget_delay(self.browser_window, 8000, self._clear_stuck_initial_loading)
         self.browser_window.show()
+
+    def _has_native_windows_webauthn(self, page_or_cls=None) -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            from ms_accounts import supports_webauthn_in_qt
+            target = page_or_cls if page_or_cls is not None else getattr(self, "web_page", None)
+            return bool(supports_webauthn_in_qt(target))
+        except Exception:
+            return False
 
     def _abort_webauthn_for_password(self):
         btn = getattr(self, "browser_use_pwd_btn", None)

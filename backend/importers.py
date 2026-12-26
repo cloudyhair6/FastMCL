@@ -54,11 +54,26 @@ from profiles import (  # noqa: E402
 from quick_play import _discover_worlds_in_dir  # noqa: E402
 
 _OFFICIAL_INTERNAL_DIRS = {
-    "assets", "bin", "caches", "config", "crash-reports", "defaultconfigs",
-    "downloads", "libraries", "logs", "mods", "natives", "patchouli_books",
-    "resourcepacks", "runtime", "saves", "screenshots", "shaderpacks",
-    "versions", "webcache", "webcache2", ".cache", ".mixin.out",
+    "assets", "backups", "backup", "bin", "cache", "caches", "config", "crash-reports",
+    "debug", "defaultconfigs", "distant_horizons_server_data", "downloads", "essential",
+    "journeymap", "kubejs", "libraries", "local", "logs", "mods", "natives",
+    "patchouli_books", "replay_recordings", "resourcepacks", "runtime", "saves",
+    "schematics", "screenshots", "shaderpacks", "temp", "tmp", "versions",
+    "webcache", "webcache2", "xaeromap", "xaerominimap", "xaeroworldmap",
+    ".cache", ".fabric", ".mixin.out", ".quilt",
 }
+
+_NON_INSTANCE_SUBDIR_NAMES = {
+    "_launcher_temp", "_mmc_temp", "backups", "backup", "cache", ".cache",
+    "catpacks", "crash-reports", "downloads", "icons", "java", "libraries",
+    "logs", "meta", "temp", "tmp", ".tmp",
+}
+
+_OS_JUNK_FILENAMES = {"desktop.ini", "thumbs.db", ".ds_store"}
+
+_NON_MOD_LOOSE_JAR_TOKENS = (
+    "installer", "minecraft_server", "server.jar", "bootstrap", "launcher", "optifine_hd",
+)
 
 
 def _safe_is_dir(p: Path) -> bool:
@@ -94,6 +109,33 @@ def _safe_resolve(p: Path) -> str:
         return str(Path(p).resolve())
     except OSError:
         return str(p)
+
+
+def _canonical_path_key(p: Path | str) -> str:
+    try:
+        real = os.path.realpath(str(p))
+    except OSError:
+        real = _safe_resolve(Path(p))
+    return os.path.normcase(os.path.normpath(real))
+
+
+def _is_valid_flat_version_json(json_file: Path) -> bool:
+    """Return True only when a flat `versions/<id>.json` is a real Minecraft version spec (never `version_manifest_v2.json`)."""
+    stem_low = json_file.stem.lower()
+    if stem_low.startswith("version_manifest") or stem_low in ("manifest", "index", "profiles"):
+        return False
+    parent = json_file.parent
+    if _safe_is_file(parent / f"{json_file.stem}.jar") or _safe_is_file(parent / f"{json_file.stem}-client.jar"):
+        return True
+    try:
+        data = json.loads(json_file.read_text(encoding="utf-8", errors="ignore"))
+        if isinstance(data, dict) and data.get("id") == json_file.stem and (
+            data.get("mainClass") or data.get("inheritsFrom") or data.get("libraries")
+        ):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _is_opaque_profile_id(text: str) -> bool:
@@ -223,6 +265,7 @@ def parse_official_launcher_profiles(mc_root: Path) -> list[dict]:
     versions_src_str = _safe_resolve(root_versions_dir) if _safe_is_dir(root_versions_dir) else ""
 
     raw_profiles: list[dict] = []
+    has_profiles_manifest = False
     for prof_fname in ("launcher_profiles.json", "launcher_profiles_microsoft_store.json"):
         pf = mc_root / prof_fname
         if not _safe_is_file(pf):
@@ -234,6 +277,8 @@ def parse_official_launcher_profiles(mc_root: Path) -> list[dict]:
         prof_map = pdata.get("profiles") if isinstance(pdata, dict) else None
         if not isinstance(prof_map, dict):
             continue
+        if prof_map:
+            has_profiles_manifest = True
         for pid, entry in prof_map.items():
             if not isinstance(entry, dict):
                 continue
@@ -272,16 +317,21 @@ def parse_official_launcher_profiles(mc_root: Path) -> list[dict]:
                 "ram_mb": ram_mb,
             })
 
-    known_paths: set[str] = {_safe_resolve(rp["path_obj"]) for rp in raw_profiles}
+    known_paths: set[str] = {_canonical_path_key(rp["path_obj"]) for rp in raw_profiles}
 
     for container_name in ("instances", "profiles"):
         cdir = mc_root / container_name
         if _safe_is_dir(cdir):
             for ch in _safe_iterdir(cdir):
-                if _safe_is_dir(ch) and not ch.name.startswith(".") and _looks_like_mc_root_dir(ch):
-                    rp = _safe_resolve(ch)
-                    if rp not in known_paths:
-                        known_paths.add(rp)
+                if (
+                    _safe_is_dir(ch)
+                    and not ch.name.startswith(".")
+                    and ch.name.lower() not in _NON_INSTANCE_SUBDIR_NAMES
+                    and _looks_like_mc_root_dir(ch)
+                ):
+                    rp_key = _canonical_path_key(ch)
+                    if rp_key not in known_paths:
+                        known_paths.add(rp_key)
                         raw_profiles.append({
                             "profile_id": ch.name,
                             "name": ch.name,
@@ -291,31 +341,52 @@ def parse_official_launcher_profiles(mc_root: Path) -> list[dict]:
                             "ram_mb": None,
                         })
 
-    for ch in _safe_iterdir(mc_root):
-        if not _safe_is_dir(ch) or ch.name.startswith(".") or ch.name.lower() in _OFFICIAL_INTERNAL_DIRS:
-            continue
-        if any(_safe_is_dir(ch / marker) or _safe_is_file(ch / marker) for marker in ("saves", "mods", "resourcepacks", "shaderpacks", "options.txt")):
-            rp = _safe_resolve(ch)
-            if rp not in known_paths:
-                known_paths.add(rp)
-                raw_profiles.append({
-                    "profile_id": ch.name,
-                    "name": ch.name,
-                    "type": "custom",
-                    "path_obj": ch,
-                    "last_version_id": "",
-                    "ram_mb": None,
-                })
+    # Only scan unreferenced sibling folders inside mc_root when NO launcher_profiles.json
+    # manifest defines the user's profiles (prevents resurrecting deleted profiles, '- Copy'
+    # Explorer backups, or mod data subdirectories).
+    if not has_profiles_manifest:
+        for ch in _safe_iterdir(mc_root):
+            low_name = ch.name.lower()
+            if not _safe_is_dir(ch) or ch.name.startswith(".") or low_name in _OFFICIAL_INTERNAL_DIRS:
+                continue
+            if " - copy" in low_name or low_name.endswith(("_copy", ".bak", "_backup")):
+                continue
+            has_real_sub_data = (
+                bool(_discover_worlds_in_dir(ch / "saves", max_depth=1))
+                or any(
+                    _safe_is_file(p) and p.suffix.lower() == ".jar"
+                    for p in (_safe_iterdir(ch / "mods") if _safe_is_dir(ch / "mods") else [])
+                )
+            )
+            if has_real_sub_data:
+                rp_key = _canonical_path_key(ch)
+                if rp_key not in known_paths:
+                    known_paths.add(rp_key)
+                    raw_profiles.append({
+                        "profile_id": ch.name,
+                        "name": ch.name,
+                        "type": "custom",
+                        "path_obj": ch,
+                        "last_version_id": "",
+                        "ram_mb": None,
+                    })
 
     grouped: dict[str, list[dict]] = {}
+    key_to_res: dict[str, str] = {}
+    root_key = _canonical_path_key(mc_root)
+    explicit_root_profile = False
     for rp in raw_profiles:
         gpath = rp["path_obj"]
         if not _safe_is_dir(gpath):
             continue
-        res_p = _safe_resolve(gpath)
+        ckey = _canonical_path_key(gpath)
+        if ckey == root_key:
+            explicit_root_profile = True
+        res_p = key_to_res.setdefault(ckey, _safe_resolve(gpath))
         grouped.setdefault(res_p, []).append(rp)
 
-    if root_res not in grouped:
+    if root_key not in key_to_res:
+        key_to_res[root_key] = root_res
         grouped[root_res] = [{
             "profile_id": "root",
             "name": "Official Minecraft",
@@ -325,13 +396,24 @@ def parse_official_launcher_profiles(mc_root: Path) -> list[dict]:
             "ram_mb": None,
         }]
 
+    non_root_res_keys = [k for k in grouped.keys() if _canonical_path_key(k) != root_key]
+    sub_profile_dirs_under_root = {
+        _canonical_path_key(k)
+        for k in non_root_res_keys
+        if _canonical_path_key(Path(k).parent) == root_key
+    }
+
     discovered: list[dict] = []
-    ordered_keys = [k for k in grouped.keys() if k != root_res] + ([root_res] if root_res in grouped else [])
+    ordered_keys = non_root_res_keys + ([key_to_res[root_key]] if root_key in key_to_res else [])
     for res_p in ordered_keys:
         items = grouped[res_p]
-        is_root = (res_p == root_res)
+        is_root = (_canonical_path_key(res_p) == root_key)
         gpath = Path(res_p)
-        info = analyze_import_directory(gpath, _scan_official_profiles=False)
+        info = analyze_import_directory(
+            gpath,
+            _scan_official_profiles=False,
+            _exclude_child_dirs=(sub_profile_dirs_under_root if is_root else None),
+        )
         if not info.get("exists"):
             continue
 
@@ -363,17 +445,33 @@ def parse_official_launcher_profiles(mc_root: Path) -> list[dict]:
                 if not best_mc and mc_h:
                     best_mc = mc_h
 
-        has_content = any([
+        has_playable_user_files = any([
             info.get("mods_count", 0) > 0,
             info.get("worlds_count", 0) > 0,
-            len(info.get("versions_found") or []) > 0,
             info.get("resourcepacks_count", 0) > 0,
             info.get("shaderpacks_count", 0) > 0,
-            info.get("has_options_txt"),
-            info.get("has_servers_dat"),
-            bool(best_vid and not is_root),
-            (is_root and _safe_is_file(gpath / "launcher_profiles.json")),
         ])
+        has_own_user_files = has_playable_user_files or bool(info.get("has_options_txt")) or bool(info.get("has_servers_dat"))
+        versions_cnt = len(info.get("versions_found") or [])
+        if is_root:
+            # Do NOT report an empty .minecraft shell (with only leftover options.txt/servers.dat and
+            # 0 worlds, 0 mods, 0 versions, 0 resourcepacks, 0 shaderpacks), nor a root directory that
+            # only holds shared versions/libraries for custom gameDir sub-profiles.
+            has_content = has_playable_user_files or (
+                versions_cnt > 0 and (explicit_root_profile or has_own_user_files) and not discovered
+            )
+        else:
+            version_exists_locally = bool(
+                best_vid
+                and best_vid not in ("latest-release", "latest-snapshot")
+                and (
+                    _safe_is_file(root_versions_dir / best_vid / f"{best_vid}.json")
+                    or _safe_is_file(gpath / "versions" / best_vid / f"{best_vid}.json")
+                )
+            )
+            has_content = has_playable_user_files or versions_cnt > 0 or version_exists_locally or (
+                has_own_user_files and bool(best_vid)
+            )
         if not has_content:
             continue
 
@@ -399,7 +497,11 @@ def parse_official_launcher_profiles(mc_root: Path) -> list[dict]:
     return discovered
 
 
-def analyze_import_directory(source_dir: Path, _scan_official_profiles: bool = True) -> dict:
+def analyze_import_directory(
+    source_dir: Path,
+    _scan_official_profiles: bool = True,
+    _exclude_child_dirs: Optional[set[str]] = None,
+) -> dict:
     """
     Scan a Minecraft, Modpack, Prism/MultiMC, CurseForge, or mixed backup directory
     and detect its contents, accidental subfolder selection, non-standard layouts, and loader/MC hints.
@@ -444,7 +546,17 @@ def analyze_import_directory(source_dir: Path, _scan_official_profiles: bool = T
     detected_loader = None
     detected_mc = None
     detected_ram_mb = None
-    suggested_name = root.parent.name if root.name.lower() in (".minecraft", "minecraft", "overrides") and root.parent.name else root.name
+    _SYSTEM_PARENT_DIRS = {
+        "roaming", "local", "application support", "home", "users",
+        Path.home().name.lower(),
+    }
+    if root.name.lower() in (".minecraft", "minecraft", "overrides") and root.parent.name:
+        if root.parent.name.lower() in _SYSTEM_PARENT_DIRS and root.name.lower() in (".minecraft", "minecraft"):
+            suggested_name = "Official Minecraft"
+        else:
+            suggested_name = root.parent.name
+    else:
+        suggested_name = root.name
     if picked_subfolder_kind and parent_candidate:
         suggested_name = Path(parent_candidate).name
 
@@ -640,17 +752,30 @@ def analyze_import_directory(source_dir: Path, _scan_official_profiles: bool = T
     if picked_subfolder_kind != "mods":
         for p in _safe_iterdir(root):
             if _safe_is_file(p) and p.suffix.lower() == ".jar":
+                low_jar = p.name.lower()
+                if "client" in low_jar or any(tok in low_jar for tok in _NON_MOD_LOOSE_JAR_TOKENS):
+                    continue
                 hint = _inspect_jar_mod_hint(p)
-                if hint or "client" not in p.name.lower():
+                if hint:
                     rp = _safe_resolve(p)
                     if rp not in seen_mods:
                         seen_mods.add(rp)
                         loose_mods.append(p)
                         mod_paths.append(p)
-                        if hint and not detected_loader:
+                        if not detected_loader:
                             detected_loader = hint
 
-    world_paths = _discover_worlds_in_dir(root, max_depth=2)
+    raw_world_paths = _discover_worlds_in_dir(root, max_depth=2)
+    if _exclude_child_dirs:
+        world_paths = [
+            w for w in raw_world_paths
+            if not any(
+                _canonical_path_key(w) == ex or _canonical_path_key(w).startswith(ex + os.sep)
+                for ex in _exclude_child_dirs
+            )
+        ]
+    else:
+        world_paths = raw_world_paths
     saves_sub = Path(_safe_resolve(root / "saves")) if _safe_is_dir(root / "saves") else None
     loose_worlds = [w for w in world_paths if not saves_sub or str(w.parent) != str(saves_sub) and _safe_resolve(w.parent) != str(saves_sub)]
     is_single_world = _safe_is_file(root / "level.dat") and not _safe_exists(root / "saves")
@@ -660,12 +785,21 @@ def analyze_import_directory(source_dir: Path, _scan_official_profiles: bool = T
         for d in _safe_iterdir(root / "versions"):
             if _safe_is_dir(d) and _safe_is_file(d / f"{d.name}.json"):
                 versions_found.append(d.name)
-            elif _safe_is_file(d) and d.suffix.lower() == ".json":
+            elif _safe_is_file(d) and d.suffix.lower() == ".json" and _is_valid_flat_version_json(d):
                 versions_found.append(d.stem)
 
-    resourcepacks = [p for p in (_safe_iterdir(root / "resourcepacks") if _safe_is_dir(root / "resourcepacks") else []) if not p.name.startswith(".")]
-    shaderpacks = [p for p in (_safe_iterdir(root / "shaderpacks") if _safe_is_dir(root / "shaderpacks") else []) if not p.name.startswith(".")]
-    screenshots = [p for p in (_safe_iterdir(root / "screenshots") if _safe_is_dir(root / "screenshots") else []) if _safe_is_file(p)]
+    resourcepacks = [
+        p for p in (_safe_iterdir(root / "resourcepacks") if _safe_is_dir(root / "resourcepacks") else [])
+        if not p.name.startswith(".") and p.name.lower() not in _OS_JUNK_FILENAMES
+    ]
+    shaderpacks = [
+        p for p in (_safe_iterdir(root / "shaderpacks") if _safe_is_dir(root / "shaderpacks") else [])
+        if not p.name.startswith(".") and p.name.lower() not in _OS_JUNK_FILENAMES
+    ]
+    screenshots = [
+        p for p in (_safe_iterdir(root / "screenshots") if _safe_is_dir(root / "screenshots") else [])
+        if _safe_is_file(p) and p.name.lower() not in _OS_JUNK_FILENAMES
+    ]
 
     has_nonstandard_layout = bool(
         (loose_worlds and not is_single_world and not _safe_is_dir(root / "saves"))
@@ -941,8 +1075,11 @@ def import_profile_from_directory(
         if auto_sort_loose and not info.get("is_single_world"):
             for p in list(target_base.iterdir()):
                 if p.is_file() and p.suffix.lower() == ".jar":
+                    low_jar = p.name.lower()
+                    if "client" in low_jar or any(tok in low_jar for tok in _NON_MOD_LOOSE_JAR_TOKENS):
+                        continue
                     hint = _inspect_jar_mod_hint(p)
-                    if hint or "client" not in p.name.lower():
+                    if hint:
                         (target_base / "mods").mkdir(parents=True, exist_ok=True)
                         dest = target_base / "mods" / p.name
                         if not dest.exists():
@@ -1062,30 +1199,64 @@ def discover_external_installations(custom_sources: Optional[list[tuple[str, str
 
     found: list[dict] = []
     seen_paths: set[str] = set()
-
-    def _inspect_candidate(source_app: str, path: Path, fallback_name: str):
+    if custom_sources is None:
+        # Never auto-detect FastMCL's own runtime root, shared downloads dir, or already-configured FastMCL profile dirs.
         try:
-            if not path.is_dir():
+            rt_root = runtime_root_dir()
+            seen_paths.add(_canonical_path_key(rt_root))
+            seen_paths.add(_canonical_path_key(rt_root / "minecraft_downloads"))
+            cfg = runtime_load_config()
+            for p_entry in ((cfg.get("profiles") or {}).values() if isinstance(cfg, dict) else ()):
+                if isinstance(p_entry, dict) and p_entry.get("base_dir"):
+                    bp = Path(str(p_entry["base_dir"]))
+                    if not bp.is_absolute():
+                        bp = rt_root / bp
+                    seen_paths.add(_canonical_path_key(bp))
+        except Exception:
+            pass
+
+    _INSTANCE_META_MARKERS = (
+        "minecraftinstance.json",
+        "manifest.json",
+        "modrinth.index.json",
+        "profile.json",
+        "instance.cfg",
+        "mmc-pack.json",
+        "instance.json",
+        "bin/version.json",
+    )
+
+    def _inspect_candidate(source_app: str, path: Path, fallback_name: str, is_instance_child: bool = False):
+        try:
+            if not _safe_is_dir(path):
                 return
-            resolved = str(path.resolve())
-            if resolved in seen_paths:
+            resolved = _safe_resolve(path)
+            ckey = _canonical_path_key(path)
+            if ckey in seen_paths:
                 return
-            info = analyze_import_directory(path)
+            info = analyze_import_directory(path, _scan_official_profiles=not is_instance_child)
             if not info.get("exists"):
                 return
-            has_content = any([
+            res_root = Path(info["resolved_root"])
+            res_key = _canonical_path_key(res_root)
+            if res_key in seen_paths:
+                return
+            has_instance_meta = any(
+                _safe_is_file(path / m) or _safe_is_file(res_root / m)
+                for m in _INSTANCE_META_MARKERS
+            )
+            has_playable_data = any([
                 info.get("mods_count", 0) > 0,
                 info.get("worlds_count", 0) > 0,
                 len(info.get("versions_found") or []) > 0,
                 info.get("resourcepacks_count", 0) > 0,
                 info.get("shaderpacks_count", 0) > 0,
-                info.get("has_options_txt"),
-                info.get("has_servers_dat"),
-                (Path(info["resolved_root"]) / "launcher_profiles.json").is_file(),
             ])
+            has_content = has_playable_data or (is_instance_child and has_instance_meta)
             if not has_content:
                 return
-            seen_paths.add(resolved)
+            seen_paths.add(ckey)
+            seen_paths.add(res_key)
             name = fallback_name if fallback_name else (info.get("suggested_name") or path.name)
             if source_app != "Official Minecraft Launcher" and info.get("suggested_name"):
                 name = info["suggested_name"]
@@ -1111,18 +1282,23 @@ def discover_external_installations(custom_sources: Optional[list[tuple[str, str
         try:
             if kind == "root":
                 official_entries = parse_official_launcher_profiles(base_p)
-                if official_entries:
-                    for oe in official_entries:
-                        res_p = oe.get("path")
-                        if res_p and res_p not in seen_paths:
-                            seen_paths.add(res_p)
+                for oe in official_entries:
+                    res_p = oe.get("path")
+                    if res_p:
+                        ckey = _canonical_path_key(res_p)
+                        if ckey not in seen_paths:
+                            seen_paths.add(ckey)
                             found.append(oe)
-                else:
-                    _inspect_candidate(source_app, base_p, "Official Minecraft")
             else:
                 for child in _safe_iterdir(base_p):
-                    if _safe_is_dir(child) and not child.name.startswith("."):
-                        _inspect_candidate(source_app, child, child.name)
+                    low_c = child.name.lower()
+                    if (
+                        _safe_is_dir(child)
+                        and not child.name.startswith(".")
+                        and low_c not in _NON_INSTANCE_SUBDIR_NAMES
+                        and not low_c.startswith(("_", "."))
+                    ):
+                        _inspect_candidate(source_app, child, child.name, is_instance_child=True)
         except Exception:
             pass
     return found

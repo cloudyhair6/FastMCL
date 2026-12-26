@@ -251,15 +251,67 @@ class _SwitchToBrowserRequested(RuntimeError):
     """Raised when the user opts to continue Microsoft sign-in in their default browser."""
 
 
-def build_webauthn_js_hook(auto_fallback_ms: int = 0) -> str:
+def get_true_windows_version() -> tuple[int, int, int]:
+    """Return un-shimmed Windows ``(major, minor, build)`` via ``ntdll.RtlGetVersion``."""
+    override = (os.environ.get("FASTMCL_WIN_VER") or "").strip()
+    if override:
+        parts = [int(x) for x in override.split(".") if x.strip().isdigit()]
+        while len(parts) < 3:
+            parts.append(0)
+        return (parts[0], parts[1], parts[2])
+    if os.name != "nt":
+        return (0, 0, 0)
+    try:
+        import ctypes
+
+        class _OSVERSIONINFOW(ctypes.Structure):
+            _fields_ = [
+                ("dwOSVersionInfoSize", ctypes.c_ulong),
+                ("dwMajorVersion", ctypes.c_ulong),
+                ("dwMinorVersion", ctypes.c_ulong),
+                ("dwBuildNumber", ctypes.c_ulong),
+                ("dwPlatformId", ctypes.c_ulong),
+                ("szCSDVersion", ctypes.c_wchar * 128),
+            ]
+
+        info = _OSVERSIONINFOW()
+        info.dwOSVersionInfoSize = ctypes.sizeof(_OSVERSIONINFOW)
+        if ctypes.windll.ntdll.RtlGetVersion(ctypes.byref(info)) == 0 and info.dwMajorVersion > 0:
+            return (int(info.dwMajorVersion), int(info.dwMinorVersion), int(info.dwBuildNumber))
+    except Exception:
+        pass
+    try:
+        wv = sys.getwindowsversion()
+        return (int(wv.major), int(wv.minor), int(wv.build))
+    except Exception:
+        return (10, 0, 0)
+
+
+def supports_webauthn_in_qt(page_or_cls=None) -> bool:
+    """Return True only when both the OS and Qt WebEngine support WebAuthn UX prompts.
+
+    Returns False on Windows 7/8/8.1 (missing webauthn.dll) and on PyQt5 / Qt 5.15
+    (missing QWebEnginePage.webAuthUxRequested, where Chromium 87 hangs on passkey prompts).
+    """
+    if os.name == "nt" and get_true_windows_version()[0] < 10:
+        return False
+    if page_or_cls is not None and not hasattr(page_or_cls, "webAuthUxRequested"):
+        return False
+    return True
+
+
+def build_webauthn_js_hook(auto_fallback_ms: int = 0, disable_webauthn: bool = False) -> str:
     """Build injected JS hook wrapping navigator.credentials.get/create.
 
     Tracks interactive WebAuthn lifecycle via console messages, exposes
     window.__agy_abort_webauthn(reason) to fall back to password entry cleanly,
     and optionally rejects with a standard NotAllowedError DOMException after
-    auto_fallback_ms if no Qt WebAuthn UX dialog opened.
+    auto_fallback_ms if no Qt WebAuthn UX dialog opened (or immediately without
+    invoking Chromium's hanging authenticator backend when disable_webauthn=True,
+    e.g. on Windows 7 / Qt 5.15 WebEngine).
     """
     delay_ms = max(0, int(auto_fallback_ms or 0))
+    disable_lit = "true" if disable_webauthn else "false"
     return f"""
         (function() {{
             if (window.__agy_webauthn_hooked) return;
@@ -271,6 +323,7 @@ def build_webauthn_js_hook(auto_fallback_ms: int = 0) -> str:
             const rawLog = (window.console && window.console.log) ? window.console.log.bind(window.console) : function() {{}};
             const rawWarn = (window.console && window.console.warn) ? window.console.warn.bind(window.console) : rawLog;
             const autoFallbackMs = {delay_ms};
+            const disableWebAuthn = {disable_lit};
 
             function notify(tag) {{
                 try {{ rawLog(tag); }} catch (e) {{}}
@@ -298,12 +351,38 @@ def build_webauthn_js_hook(auto_fallback_ms: int = 0) -> str:
                 return makeNotAllowedError(err && err.message ? String(err.message) : String(err || "Passkey unavailable"));
             }}
 
+            if (disableWebAuthn && typeof PublicKeyCredential !== "undefined") {{
+                try {{
+                    PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = function() {{
+                        return Promise.resolve(false);
+                    }};
+                }} catch (e) {{}}
+                try {{
+                    PublicKeyCredential.isConditionalMediationAvailable = function() {{
+                        return Promise.resolve(false);
+                    }};
+                }} catch (e) {{}}
+            }}
+
             function wrapWebAuthn(origFn) {{
                 if (!origFn || origFn.__agy_wrapped) return origFn;
                 const wrapped = function(options) {{
                     const self = this;
                     const callArgs = arguments;
                     const isConditional = Boolean(options && options.mediation === "conditional");
+                    if (disableWebAuthn) {{
+                        return new Promise(function(_resolve, reject) {{
+                            setTimeout(function() {{
+                                if (!isConditional) {{
+                                    notify("AGY_WEBAUTHN_AUTO_FALLBACK");
+                                }}
+                                reject(makeNotAllowedError(
+                                    "Passkey and security key sign-in are not supported in this legacy embedded browser. Choose Password / Other ways to sign in, or click 'Open in Default Browser'."
+                                ));
+                            }}, 40);
+                        }});
+                    }}
+
                     if (!isConditional) {{
                         window.__agy_webauthn_ux_active = false;
                         notify("AGY_WEBAUTHN_START");
@@ -393,11 +472,8 @@ def supports_windows_wam() -> bool:
     """Return True only on Windows 10+ where WAM broker + pymsalruntime are supported."""
     if sys.platform != "win32":
         return False
-    try:
-        if sys.getwindowsversion().major < 10:
-            return False
-    except Exception:
-        pass
+    if get_true_windows_version()[0] < 10:
+        return False
     try:
         import importlib.util
         return importlib.util.find_spec("pymsalruntime") is not None
@@ -806,7 +882,11 @@ def _open_qt_oauth_popup(auth_url: str, redirect_prefix: str = LIVE_DESKTOP_REDI
     """Open a built-in Qt WebEngine popup window for direct Microsoft OAuth login (PyQt6 or PyQt5)."""
     try:
         _qt_pref = (os.environ.get("FASTMCL_QT_API") or "").strip()
-        _order = ("PyQt5", "PyQt6") if _qt_pref == "5" else (("PyQt6",) if _qt_pref == "6" else ("PyQt6", "PyQt5"))
+        _order = (
+            ("PyQt5", "PyQt6")
+            if (_qt_pref == "5" or (os.name == "nt" and get_true_windows_version()[0] < 10 and _qt_pref != "6"))
+            else (("PyQt6",) if _qt_pref == "6" else ("PyQt6", "PyQt5"))
+        )
         _loaded = False
         _last_exc = None
         for _pkg in _order:
@@ -880,8 +960,14 @@ def _open_qt_oauth_popup(auth_url: str, redirect_prefix: str = LIVE_DESKTOP_REDI
     except Exception:
         pass
 
+    _webauthn_supported = supports_webauthn_in_qt(QWebEnginePage)
     hook_script = QWebEngineScript()
-    hook_script.setSourceCode(build_webauthn_js_hook(auto_fallback_ms=3500 if os.name != "nt" else 0))
+    hook_script.setSourceCode(
+        build_webauthn_js_hook(
+            auto_fallback_ms=(3500 if (os.name != "nt" or not _webauthn_supported) else 0),
+            disable_webauthn=(not _webauthn_supported),
+        )
+    )
     hook_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
     hook_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
     hook_script.setRunsOnSubFrames(True)
@@ -915,6 +1001,13 @@ def _open_qt_oauth_popup(auth_url: str, redirect_prefix: str = LIVE_DESKTOP_REDI
             super().javaScriptConsoleMessage(level, message, lineNumber, sourceID)
 
     page = _PopupWebPage(profile)
+    try:
+        for existing_ps in list(page.scripts().toList()):
+            if existing_ps.name() in ("webauthn_hook", "webauthn_hook_v2"):
+                page.scripts().remove(existing_ps)
+        page.scripts().insert(hook_script)
+    except Exception:
+        pass
     view = QWebEngineView()
     view.setPage(page)
 

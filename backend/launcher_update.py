@@ -104,8 +104,8 @@ def _resolve_resource_dir() -> Path:
 _pkg_dir = Path(__file__).resolve().parent
 ROOT_DIR = _resolve_root_dir()
 RESOURCE_DIR = _resolve_resource_dir()
-CONFIG_FILE = "updater_config.json"
-LEGACY_CONFIG_FILE = "launcher_config.json"
+CONFIG_FILE = "launcher_config.json"
+LEGACY_CONFIG_FILE = "updater_config.json"
 CONFIG_PATH = ROOT_DIR / CONFIG_FILE
 LEGACY_CONFIG_PATH = ROOT_DIR / LEGACY_CONFIG_FILE
 REQUIREMENTS_PATH = ROOT_DIR / "backend" / "requirements.txt"
@@ -594,7 +594,7 @@ def extract_build_types(download_options: dict | None = None, selected_opts=None
         sources.append(local_opts)
 
     found: list[str] = []
-    reserved_non_variant = {"win", "macos", "other", "files", "update ignore files", "release assets", "assets"}
+    reserved_non_variant = set(ALL_PLATFORM_KEYS) | {"files", "update ignore files", "release assets", "assets"}
     for src in sources:
         opt_names = extract_download_option_names(src)
         inspect_opts = [o for o in (selected_opts or opt_names) if o in opt_names] or opt_names
@@ -734,19 +734,18 @@ def _write_json_atomic(path: Path, data: dict):
 
 
 def save_updater_config(updater_cfg: dict, install_dir: str | Path | None = None):
-    """Save updater state into `updater_config.json` and clean any legacy `updater` block from `launcher_config.json`."""
+    """Save updater state inside `launcher_config.json['updater']` and remove any legacy `updater_config.json`."""
     base = Path(install_dir) if install_dir else ROOT_DIR
     base.mkdir(parents=True, exist_ok=True)
     cfg_path = base / CONFIG_FILE
-    legacy_launcher_path = base / LEGACY_CONFIG_FILE
+    legacy_updater_path = base / LEGACY_CONFIG_FILE
 
     default_bt = get_default_build_type()
     default_ch = get_default_channel()
-    prev_updater = _read_json_dict(cfg_path)
-    if not prev_updater and legacy_launcher_path.is_file():
-        l_raw = _read_json_dict(legacy_launcher_path)
-        if isinstance(l_raw.get("updater"), dict):
-            prev_updater = dict(l_raw["updater"])
+    full_cfg = _read_json_dict(cfg_path)
+    prev_updater = dict(full_cfg.get("updater")) if isinstance(full_cfg.get("updater"), dict) else {}
+    if not prev_updater and legacy_updater_path.is_file():
+        prev_updater = _read_json_dict(legacy_updater_path)
 
     channel = normalize_channel(updater_cfg.get("channel") or prev_updater.get("channel") or default_ch)
     build_type = normalize_build_type(updater_cfg.get("build_type") or prev_updater.get("build_type") or default_bt)
@@ -758,60 +757,55 @@ def save_updater_config(updater_cfg: dict, install_dir: str | Path | None = None
         "build_type": build_type,
         "install_dir": str(updater_cfg.get("install_dir") or base),
     }
-    _write_json_atomic(cfg_path, payload_cfg)
+    for flat_k in ("current_version", "selected_options", "install_dir", "channel", "build_type"):
+        full_cfg.pop(flat_k, None)
+    full_cfg["updater"] = payload_cfg
+    _write_json_atomic(cfg_path, full_cfg)
 
-    if legacy_launcher_path.is_file():
-        full_cfg = _read_json_dict(legacy_launcher_path)
-        cleaned = False
-        if "updater" in full_cfg:
-            full_cfg.pop("updater", None)
-            cleaned = True
-        for k in ("current_version", "selected_options", "install_dir", "channel", "build_type"):
-            if k in full_cfg and "profiles" not in full_cfg and "accounts" not in full_cfg:
-                # Only remove standalone updater keys if launcher_config shouldn't hold them
+    if legacy_updater_path.exists():
+        try:
+            legacy_updater_path.unlink()
+        except OSError:
+            pass
+
+    for mod_name in ("config", "backend.config"):
+        cmod = sys.modules.get(mod_name)
+        if cmod is not None and hasattr(cmod, "invalidate_cache"):
+            try:
+                cmod.invalidate_cache()
+            except Exception:
                 pass
-        if cleaned:
-            _write_json_atomic(legacy_launcher_path, full_cfg)
 
 
 def load_config(install_dir: str | Path | None = None) -> dict:
-    """Load updater config from `updater_config.json`, migrating any legacy block from `launcher_config.json`."""
+    """Load updater config from `launcher_config.json['updater']`, migrating any legacy `updater_config.json`."""
     base = Path(install_dir) if install_dir else ROOT_DIR
     cfg_path = base / CONFIG_FILE
-    legacy_launcher_path = base / LEGACY_CONFIG_FILE
+    legacy_updater_path = base / LEGACY_CONFIG_FILE
 
     default_bt = get_default_build_type()
     default_ch = get_default_channel()
-    updater = _read_json_dict(cfg_path)
-    if updater:
-        out = dict(updater)
-        out["channel"] = normalize_channel(out.get("channel") or default_ch)
-        out["build_type"] = normalize_build_type(out.get("build_type") or default_bt)
+    full_cfg = _read_json_dict(cfg_path)
+    legacy_file_upd = _read_json_dict(legacy_updater_path) if legacy_updater_path.is_file() else {}
+    embedded_upd = dict(full_cfg.get("updater")) if isinstance(full_cfg.get("updater"), dict) else {}
+    flat_upd = {
+        k: full_cfg[k]
+        for k in ("current_version", "selected_options", "install_dir", "channel", "build_type")
+        if k in full_cfg
+    }
+
+    if embedded_upd or legacy_file_upd or flat_upd:
+        merged = {**flat_upd, **legacy_file_upd, **embedded_upd}
+        out = {
+            "current_version": str(merged.get("current_version") or DEFAULT_LAUNCHER_VERSION),
+            "selected_options": list(merged.get("selected_options") or [DEFAULT_OPTION]),
+            "channel": normalize_channel(merged.get("channel") or default_ch),
+            "build_type": normalize_build_type(merged.get("build_type") or default_bt),
+            "install_dir": str(merged.get("install_dir") or base),
+        }
+        if legacy_file_upd or flat_upd or legacy_updater_path.exists():
+            save_updater_config(out, base)
         return out
-
-    full_cfg = _read_json_dict(legacy_launcher_path)
-    legacy_upd = full_cfg.get("updater")
-    if isinstance(legacy_upd, dict) and legacy_upd:
-        migrated = {
-            "current_version": str(legacy_upd.get("current_version") or DEFAULT_LAUNCHER_VERSION),
-            "selected_options": list(legacy_upd.get("selected_options") or [DEFAULT_OPTION]),
-            "channel": normalize_channel(legacy_upd.get("channel") or default_ch),
-            "build_type": normalize_build_type(legacy_upd.get("build_type") or default_bt),
-            "install_dir": str(legacy_upd.get("install_dir") or base),
-        }
-        save_updater_config(migrated, base)
-        return migrated
-
-    if any(k in full_cfg for k in ("current_version", "selected_options", "install_dir")):
-        migrated = {
-            "current_version": str(full_cfg.get("current_version") or DEFAULT_LAUNCHER_VERSION),
-            "selected_options": list(full_cfg.get("selected_options") or [DEFAULT_OPTION]),
-            "channel": normalize_channel(full_cfg.get("channel") or default_ch),
-            "build_type": normalize_build_type(full_cfg.get("build_type") or default_bt),
-            "install_dir": str(full_cfg.get("install_dir") or base),
-        }
-        save_updater_config(migrated, base)
-        return migrated
 
     default_cfg = {
         "current_version": DEFAULT_LAUNCHER_VERSION,
@@ -1147,13 +1141,70 @@ def download_file_content(path: str, tag: str, chunk_progress_cb=None):
     return None
 
 
+ALL_PLATFORM_KEYS = ("win10", "win11", "win7", "win", "macos", "other")
+
+
+def get_true_windows_version() -> tuple[int, int, int]:
+    """Return un-shimmed Windows `(major, minor, build)` via ntdll.RtlGetVersion (or `(0, 0, 0)` off Windows)."""
+    override = (os.environ.get("FASTMCL_WIN_VER") or "").strip()
+    if override:
+        parts = [int(x) for x in override.split(".") if x.strip().isdigit()]
+        while len(parts) < 3:
+            parts.append(0)
+        return (parts[0], parts[1], parts[2])
+    if os.name != "nt":
+        return (0, 0, 0)
+    try:
+        import ctypes
+
+        class _OSVERSIONINFOW(ctypes.Structure):
+            _fields_ = [
+                ("dwOSVersionInfoSize", ctypes.c_ulong),
+                ("dwMajorVersion", ctypes.c_ulong),
+                ("dwMinorVersion", ctypes.c_ulong),
+                ("dwBuildNumber", ctypes.c_ulong),
+                ("dwPlatformId", ctypes.c_ulong),
+                ("szCSDVersion", ctypes.c_wchar * 128),
+            ]
+
+        info = _OSVERSIONINFOW()
+        info.dwOSVersionInfoSize = ctypes.sizeof(_OSVERSIONINFOW)
+        if ctypes.windll.ntdll.RtlGetVersion(ctypes.byref(info)) == 0 and info.dwMajorVersion > 0:
+            return (int(info.dwMajorVersion), int(info.dwMinorVersion), int(info.dwBuildNumber))
+    except Exception:
+        pass
+    try:
+        wv = sys.getwindowsversion()
+        return (int(wv[0]), int(wv[1]), int(wv[2]))
+    except Exception:
+        return (10, 0, 0)
+
+
 def get_platform_key() -> str:
-    """Return normalized platform key used by download_options.json ('win', 'macos', or 'other')."""
+    """Return OS platform key matching download_options.json ('win10', 'win7', 'macos', or 'other')."""
+    override = (os.environ.get("FASTMCL_PLATFORM_KEY") or "").strip().lower()
+    if override:
+        return override
     if sys.platform == "win32" or os.name == "nt":
-        return "win"
+        return "win10" if get_true_windows_version()[0] >= 10 else "win7"
     if sys.platform == "darwin":
         return "macos"
     return "other"
+
+
+def _platform_lookup_order(plat: str) -> tuple[str, ...]:
+    p = str(plat or "").strip().lower()
+    if p in ("win10", "win11"):
+        return ("win10", "win11", "win", "win7", "other")
+    if p == "win7":
+        return ("win7", "win", "win10", "other")
+    if p == "win":
+        if get_true_windows_version()[0] >= 10:
+            return ("win", "win10", "win11", "win7", "other")
+        return ("win", "win7", "win10", "other")
+    if p == "macos":
+        return ("macos", "other")
+    return ("other", "macos", "win10", "win", "win7")
 
 
 def extract_download_option_names(download_options: dict | None) -> list[str]:
@@ -1168,7 +1219,7 @@ def extract_download_option_names(download_options: dict | None) -> list[str]:
         if not isinstance(v, (dict, list)):
             continue
         norm_k = str(k).strip().lower().replace("_", " ")
-        if norm_k in ("compiled", "source") and has_default and isinstance(v, dict) and any(p in v for p in ("win", "macos", "other")):
+        if norm_k in ("compiled", "source") and has_default and isinstance(v, dict) and any(p in v for p in ALL_PLATFORM_KEYS):
             continue
         names.append(str(k))
     return names
@@ -1217,7 +1268,7 @@ def resolve_option_platform_data(
         return empty
 
     variant_node = opt_data
-    direct_plat_keys = {"win", "macos", "other"}
+    direct_plat_keys = set(ALL_PLATFORM_KEYS)
     variant_keys = [
         k for k, v in opt_data.items()
         if isinstance(v, dict) and str(k).strip().lower() not in direct_plat_keys
@@ -1248,12 +1299,11 @@ def resolve_option_platform_data(
 
     target = variant_node
     if any(k in variant_node for k in direct_plat_keys):
-        target = variant_node.get(plat)
-        if not isinstance(target, dict):
-            for fallback_k in ("other", "macos", "win"):
-                if isinstance(variant_node.get(fallback_k), dict):
-                    target = variant_node[fallback_k]
-                    break
+        target = None
+        for cand_k in _platform_lookup_order(plat):
+            if isinstance(variant_node.get(cand_k), dict):
+                target = variant_node[cand_k]
+                break
         if not isinstance(target, dict):
             return empty
 
@@ -1387,24 +1437,6 @@ def _is_ignored_rel_path(rel_path: str, ignore_set: set[str]) -> bool:
     return any(norm == ig or norm.startswith(ig + "/") for ig in ignore_set)
 
 
-def prefers_win7_binary() -> bool:
-    """Return True when the host/runtime should prefer Windows 7 (Python 3.8 + PyQt5) binaries."""
-    if os.name != "nt":
-        return False
-    if (os.environ.get("FASTMCL_WIN7") or "").strip() == "1":
-        return True
-    if sys.version_info < (3, 9):
-        return True
-    if getattr(sys, "frozen", False) and "-win7" in os.path.basename(sys.executable).lower():
-        return True
-    try:
-        if sys.getwindowsversion()[:2] < (10, 0):
-            return True
-    except Exception:
-        pass
-    return False
-
-
 def resolve_release_assets(
     paths,
     release_assets,
@@ -1507,31 +1539,7 @@ def resolve_release_assets(
         stem = os.path.splitext(base_name)[0].lower()
 
         found_for_req = False
-        if plat == "win" and prefers_win7_binary() and base_name.endswith(".exe") and "-win7" not in stem:
-            parent_rel = os.path.dirname(clean)
-            win7_names = {f"{stem}-win7.exe", f"{stem}-win7.exe.zip", f"{stem}-win7.zip"}
-            for asset in rel_list:
-                if not isinstance(asset, dict):
-                    continue
-                a_name = str(asset.get("name") or "").strip()
-                a_low = a_name.lower()
-                a_url = str(asset.get("browser_download_url") or asset.get("url") or "").strip()
-                if not a_name or not a_url or _is_ignored_rel_path(a_low, ignore_set):
-                    continue
-                if a_low in win7_names:
-                    win7_rel = f"{parent_rel}/{os.path.basename(a_name) if not a_low.endswith('.zip') else (os.path.splitext(os.path.basename(clean))[0] + '-Win7.exe')}".lstrip("/")
-                    _add_asset(
-                        a_name,
-                        a_url,
-                        size=asset.get("size"),
-                        target_rel=win7_rel,
-                        extract_zip=a_low.endswith(".zip"),
-                        matched_targets=[raw_req],
-                    )
-                    found_for_req = True
-                    break
-
-        for asset in ([] if found_for_req else rel_list):
+        for asset in rel_list:
             if not isinstance(asset, dict):
                 continue
             a_name = str(asset.get("name") or "").strip()
@@ -1605,7 +1613,7 @@ def resolve_release_assets(
         if bt_low == "source":
             bundle_names.update({"src.zip", f"src-{plat}.zip", "fastmcl-src.zip"})
         else:
-            plat_aliases = [plat] + (["windows"] if plat == "win" else (["darwin", "mac"] if plat == "macos" else ["linux"]))
+            plat_aliases = [plat] + (["win", "windows"] if str(plat).startswith("win") else (["darwin", "mac"] if plat == "macos" else ["linux"]))
             for pa in plat_aliases:
                 bundle_names.update({f"fastmcl-{pa}.zip", f"fastmcl_{pa}.zip"})
             bundle_names.add("fastmcl.zip")
@@ -1892,26 +1900,32 @@ def _find_system_python() -> str | None:
 
 
 def detect_relaunch_script(install_dir: Path | str | None = None, build_type: str | None = None) -> str | None:
-    """Return the platform-appropriate relaunch binary or setup-start script filename if present."""
+    """Return the platform-appropriate relaunch binary or setup-start script configured in download_options.json."""
     base = Path(install_dir) if install_dir else ROOT_DIR
     bt = normalize_build_type(build_type if build_type is not None else load_config(base).get("build_type"))
+    local_opts = _load_local_download_options()
+    cfg_paths: list[str] = []
+    if isinstance(local_opts, dict) and local_opts:
+        plan = collect_options_plan_details(local_opts, build_type=bt)
+        cfg_paths = [str(p) for p in (plan.get("paths") or []) if p and not str(p).endswith("/")]
+
     if bt != "source":
-        if os.name == "nt":
-            win_cands = (
-                ("FastMCL-Win7.exe", "FastMCL-Win7/FastMCL-Win7.exe", "FastMCL.exe", "FastMCL/FastMCL.exe")
-                if prefers_win7_binary()
-                else ("FastMCL.exe", "FastMCL/FastMCL.exe", "FastMCL-Win7.exe", "FastMCL-Win7/FastMCL-Win7.exe")
-            )
-            for rel in win_cands:
-                if (base / rel).exists():
-                    return rel
-        elif sys.platform == "darwin":
-            if (base / "FastMCL.app").exists():
-                return "FastMCL.app"
-        else:
-            for rel in ("FastMCL", "FastMCL.AppImage", "FastMCL/FastMCL"):
-                if (base / rel).exists():
-                    return rel
+        candidates: list[str] = []
+        for cp in cfg_paths:
+            if cp not in candidates:
+                candidates.append(cp)
+            base_cp = os.path.basename(cp)
+            stem_cp = os.path.splitext(base_cp)[0]
+            sub_cp = f"{stem_cp}/{base_cp}"
+            if sub_cp not in candidates:
+                candidates.append(sub_cp)
+        for rel in candidates:
+            if (base / rel).exists():
+                return rel
+
+    for cp in cfg_paths:
+        if cp.lower().endswith((".bat", ".command", ".sh")) and (base / cp).exists():
+            return cp
 
     if os.name == "nt":
         candidates = ("setup-start.bat",)

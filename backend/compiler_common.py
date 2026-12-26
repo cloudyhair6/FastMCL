@@ -337,6 +337,8 @@ def default_metadata_for(
 ) -> BuildMetadata:
     ver, _ch = read_source_version_and_channel()
     src_pre = read_source_is_prerelease(ver)
+    is_win = sys.platform == "win32"
+    is_legacy_win = is_win and get_true_windows_version()[0] < 10
     if target_kind == "installer":
         meta = BuildMetadata(
             target_kind="installer",
@@ -347,6 +349,8 @@ def default_metadata_for(
             company_name="cloudyhair6",
             copyright_text="2026 cloudyhair6 on github",
             sync_default_channel=True,
+            target_win7=bool(is_win and (is_legacy_win or find_win7_python())),
+            target_win11=is_win,
         )
     else:
         meta = BuildMetadata(
@@ -358,6 +362,8 @@ def default_metadata_for(
             company_name="cloudyhair6",
             copyright_text="2026 cloudyhair6 on github",
             sync_default_channel=True,
+            target_win7=bool(is_win and (is_legacy_win or sys.version_info < (3, 9))),
+            target_win11=bool(is_win and not is_legacy_win and (sys.version_info >= (3, 9) or find_win10_python())),
         )
 
     if not include_saved:
@@ -409,6 +415,96 @@ def default_metadata_for(
         elif "is_prerelease" in saved:
             meta.is_prerelease = bool(saved["is_prerelease"])
     return meta
+
+
+def get_true_windows_version() -> tuple[int, int, int]:
+    """Return un-shimmed ``(major, minor, build)`` Windows version via ``RtlGetVersion``."""
+    override = (os.environ.get("FASTMCL_WIN_VER") or "").strip()
+    if override:
+        parts = [int(x) for x in override.split(".") if x.strip().isdigit()]
+        while len(parts) < 3:
+            parts.append(0)
+        return (parts[0], parts[1], parts[2])
+    if sys.platform != "win32":
+        return (0, 0, 0)
+    try:
+        import ctypes
+
+        class _OSVERSIONINFOW(ctypes.Structure):
+            _fields_ = [
+                ("dwOSVersionInfoSize", ctypes.c_ulong),
+                ("dwMajorVersion", ctypes.c_ulong),
+                ("dwMinorVersion", ctypes.c_ulong),
+                ("dwBuildNumber", ctypes.c_ulong),
+                ("dwPlatformId", ctypes.c_ulong),
+                ("szCSDVersion", ctypes.c_wchar * 128),
+            ]
+
+        info = _OSVERSIONINFOW()
+        info.dwOSVersionInfoSize = ctypes.sizeof(_OSVERSIONINFOW)
+        if ctypes.windll.ntdll.RtlGetVersion(ctypes.byref(info)) == 0 and info.dwMajorVersion > 0:
+            return (int(info.dwMajorVersion), int(info.dwMinorVersion), int(info.dwBuildNumber))
+    except Exception:
+        pass
+    try:
+        wv = sys.getwindowsversion()
+        return (int(wv.major), int(wv.minor), int(wv.build))
+    except Exception:
+        return (10, 0, 0)
+
+
+def find_win10_python() -> str | None:
+    """Locate a Python 3.9+ interpreter capable of building Windows 10/11 PyQt6 binaries."""
+    if sys.platform != "win32":
+        return None
+    if sys.version_info >= (3, 9):
+        return sys.executable
+
+    candidates: list[str] = []
+    env_py = (os.environ.get("FASTMCL_WIN10_PYTHON") or "").strip().strip('"')
+    if env_py:
+        candidates.append(env_py)
+
+    py_launcher = shutil.which("py")
+    if py_launcher:
+        for ver_flag in ("-3.13", "-3.12", "-3.11", "-3.10", "-3.9", "-3"):
+            try:
+                probe = subprocess.run(
+                    [py_launcher, ver_flag, "-c", "import sys; print(sys.executable) if sys.version_info >= (3, 9) else None"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if probe.returncode == 0 and probe.stdout.strip():
+                    candidates.append(probe.stdout.strip())
+                    break
+            except Exception:
+                pass
+
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    for root_dir in (os.environ.get("ProgramFiles", ""), local_app and str(Path(local_app) / "Programs" / "Python"), "C:\\"):
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        for tag in ("Python313", "Python312", "Python311", "Python310", "Python39"):
+            candidates.append(str(Path(root_dir) / tag / "python.exe"))
+
+    seen = set()
+    for cand in candidates:
+        norm = os.path.normcase(os.path.abspath(cand))
+        if norm in seen or not os.path.isfile(cand):
+            continue
+        seen.add(norm)
+        try:
+            chk = subprocess.run(
+                [cand, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)"],
+                capture_output=True,
+                timeout=3,
+            )
+            if chk.returncode == 0:
+                return cand
+        except Exception:
+            pass
+    return None
 
 
 def find_win7_python() -> str | None:
@@ -467,18 +563,42 @@ def find_win7_python() -> str | None:
 
 def resolve_build_python(meta: BuildMetadata) -> str:
     """Return the Python interpreter to invoke PyInstaller with for this target metadata."""
-    if not getattr(meta, "target_win7", False):
+    if sys.platform != "win32":
         return sys.executable
-    if sys.version_info[:2] == (3, 8):
-        return sys.executable
-    win7_py = find_win7_python()
-    if win7_py:
-        return win7_py
-    raise RuntimeError(
-        "Windows 7 builds require Python 3.8 + PyQt5 (not found).\n"
-        "Install Python 3.8.10 to %LOCALAPPDATA%\\Programs\\Python\\Python38-Win7 (or set FASTMCL_WIN7_PYTHON) "
-        "and install backend/requirements.txt under it."
-    )
+
+    is_legacy_win = get_true_windows_version()[0] < 10
+    # Universal Windows installer: prefer Python 3.8 + PyQt5 when available so one single
+    # FastMCL-Installer.exe runs natively on Windows 7, 8, 10, and 11.
+    if getattr(meta, "target_kind", "") == "installer":
+        win7_py = find_win7_python()
+        if win7_py and (getattr(meta, "target_win7", False) or getattr(meta, "target_win11", True) or is_legacy_win):
+            return win7_py
+        if is_legacy_win or (getattr(meta, "target_win7", False) and not getattr(meta, "target_win11", False)):
+            raise RuntimeError(
+                "Windows 7 builds require Python 3.8 + PyQt5 (not found).\n"
+                "Install Python 3.8.10 to %LOCALAPPDATA%\\Programs\\Python\\Python38-Win7 (or set FASTMCL_WIN7_PYTHON) "
+                "and install backend/requirements.txt under it."
+            )
+        return find_win10_python() or sys.executable
+
+    if getattr(meta, "target_win7", False):
+        win7_py = find_win7_python()
+        if win7_py:
+            return win7_py
+        raise RuntimeError(
+            "Windows 7 builds require Python 3.8 + PyQt5 (not found).\n"
+            "Install Python 3.8.10 to %LOCALAPPDATA%\\Programs\\Python\\Python38-Win7 (or set FASTMCL_WIN7_PYTHON) "
+            "and install backend/requirements.txt under it."
+        )
+
+    if is_legacy_win:
+        win7_py = find_win7_python()
+        if win7_py:
+            return win7_py
+    win10_py = find_win10_python()
+    if win10_py:
+        return win10_py
+    return sys.executable
 
 
 def ensure_build_dependencies(force_install: bool = False, log_cb=None, python_exe: str | None = None):
@@ -1010,15 +1130,24 @@ def metadata_from_args(args: argparse.Namespace, target_kind: str) -> BuildMetad
     else:
         is_pre = defaults.is_prerelease
 
-    if getattr(args, "all_win", False):
-        t_win11 = sys.platform == "win32"
-        t_win7 = sys.platform == "win32"
+    is_win = sys.platform == "win32"
+    is_legacy_win = is_win and get_true_windows_version()[0] < 10
+    if target_kind == "installer" and is_win:
+        if getattr(args, "all_win", False) or (args.target_win11 is None and args.target_win7 is None):
+            t_win11 = True
+            t_win7 = bool(is_legacy_win or find_win7_python())
+        else:
+            t_win11 = bool(args.target_win11)
+            t_win7 = bool(args.target_win7)
+    elif getattr(args, "all_win", False):
+        t_win11 = is_win
+        t_win7 = is_win
     elif args.target_win11 is not None or args.target_win7 is not None:
         t_win11 = bool(args.target_win11)
         t_win7 = bool(args.target_win7)
     elif getattr(args, "no_gui", False):
-        t_win11 = (sys.platform == "win32" and sys.version_info >= (3, 9))
-        t_win7 = (sys.platform == "win32" and sys.version_info < (3, 9))
+        t_win7 = bool(is_win and (is_legacy_win or sys.version_info < (3, 9)))
+        t_win11 = bool(is_win and not t_win7)
     else:
         t_win11 = defaults.target_win11
         t_win7 = defaults.target_win7
@@ -1058,6 +1187,21 @@ def build_selected_targets(meta: BuildMetadata, build_fn, log_cb=None) -> list[P
 
     artifacts: list[Path] = []
     if sys.platform == "win32":
+        if meta.target_kind == "installer":
+            if not (getattr(meta, "target_win11", False) or getattr(meta, "target_win7", False)):
+                raise ValueError("Select the Windows build target to compile FastMCL-Installer.exe.")
+            use_win7_universal = bool(find_win7_python()) and (
+                getattr(meta, "target_win7", False) or getattr(meta, "target_win11", False)
+            )
+            sub_meta = replace(
+                meta,
+                target_win7=use_win7_universal,
+                target_win11=True,
+                target_macos=False,
+            )
+            artifacts.append(build_fn(sub_meta, log_cb=log_cb))
+            return artifacts
+
         targets: list[tuple[str, bool]] = []
         if getattr(meta, "target_win11", False):
             targets.append(("Windows 10/11", False))
@@ -1104,7 +1248,14 @@ def run_compiler_entrypoint(target_kind: str, description: str, build_fn, argv: 
 def run_compiler_gui(initial_meta: BuildMetadata, build_fn):
     """Launch PyQt6/PyQt5 GUI (with Tkinter fallback) for configuring metadata, updating version, signing, and compiling."""
     pref = (os.environ.get("FASTMCL_QT_API") or "").strip()
-    order = ("PyQt5", "PyQt6") if pref == "5" else (("PyQt6",) if pref == "6" else ("PyQt6", "PyQt5"))
+    if pref == "5":
+        order = ("PyQt5", "PyQt6")
+    elif pref == "6":
+        order = ("PyQt6",)
+    elif sys.platform == "win32" and get_true_windows_version()[0] < 10:
+        order = ("PyQt5", "PyQt6")
+    else:
+        order = ("PyQt6", "PyQt5")
     for pkg in order:
         try:
             if pkg == "PyQt6":
@@ -1282,23 +1433,38 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
     is_win = sys.platform == "win32"
     is_mac = sys.platform == "darwin"
     has_win7_py = bool(find_win7_python()) if is_win else False
-    has_win11_py = is_win and (sys.version_info >= (3, 9))
+    has_win11_py = bool(find_win10_python()) if is_win else False
 
-    win11_cb = QtWidgets.QCheckBox("Windows 10 / 11 (.exe)")
-    win11_cb.setChecked(bool(initial_meta.target_win11 and has_win11_py))
-    win11_cb.setEnabled(has_win11_py)
-    if not is_win:
-        win11_cb.setToolTip("Windows executables must be compiled on Windows.")
-    elif not has_win11_py:
-        win11_cb.setToolTip("Run the compiler with Python 3.9+ + PyQt6 to compile Windows 10/11 binaries.")
+    if initial_meta.target_kind == "installer":
+        can_win_inst = is_win and (has_win7_py or has_win11_py)
+        win11_cb = QtWidgets.QCheckBox("Windows 7 / 10 / 11 Universal (FastMCL-Installer.exe)")
+        win11_cb.setChecked(bool((initial_meta.target_win11 or initial_meta.target_win7) and can_win_inst))
+        win11_cb.setEnabled(can_win_inst)
+        win11_cb.setToolTip(
+            "Automatically uses Python 3.8 + PyQt5 when available so one single FastMCL-Installer.exe runs on Windows 7, 8, 10, and 11."
+            if is_win
+            else "Windows executables must be compiled on Windows."
+        )
+        win7_cb = QtWidgets.QCheckBox()
+        win7_cb.setChecked(bool(has_win7_py and win11_cb.isChecked()))
+        win7_cb.setVisible(False)
+        win11_cb.toggled.connect(lambda checked: win7_cb.setChecked(bool(checked and has_win7_py)))
+    else:
+        win11_cb = QtWidgets.QCheckBox("Windows 10 / 11 (.exe)")
+        win11_cb.setChecked(bool(initial_meta.target_win11 and has_win11_py))
+        win11_cb.setEnabled(has_win11_py)
+        if not is_win:
+            win11_cb.setToolTip("Windows executables must be compiled on Windows.")
+        elif not has_win11_py:
+            win11_cb.setToolTip("Install Python 3.9+ + PyQt6 to compile Windows 10/11 binaries.")
 
-    win7_cb = QtWidgets.QCheckBox("Windows 7 or above (-Win7.exe)")
-    win7_cb.setChecked(bool(initial_meta.target_win7 and has_win7_py))
-    win7_cb.setEnabled(has_win7_py)
-    if not is_win:
-        win7_cb.setToolTip("Windows executables must be compiled on Windows.")
-    elif not has_win7_py:
-        win7_cb.setToolTip("Install Python 3.8 + PyQt5 (e.g. %LOCALAPPDATA%\\Programs\\Python\\Python38-Win7) to compile Windows 7+ binaries.")
+        win7_cb = QtWidgets.QCheckBox("Windows 7 or above (-Win7.exe)")
+        win7_cb.setChecked(bool(initial_meta.target_win7 and has_win7_py))
+        win7_cb.setEnabled(has_win7_py)
+        if not is_win:
+            win7_cb.setToolTip("Windows executables must be compiled on Windows.")
+        elif not has_win7_py:
+            win7_cb.setToolTip("Install Python 3.8 + PyQt5 (e.g. %LOCALAPPDATA%\\Programs\\Python\\Python38-Win7) to compile Windows 7+ binaries.")
 
     macos_cb = QtWidgets.QCheckBox("macOS (.app)")
     macos_cb.setChecked(bool(initial_meta.target_macos and is_mac))
@@ -1306,8 +1472,10 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
     if not is_mac:
         macos_cb.setToolTip("macOS .app bundles must be compiled on macOS.")
 
-    for w in (win11_cb, win7_cb, macos_cb):
-        targets_row.addWidget(w)
+    targets_row.addWidget(win11_cb)
+    if initial_meta.target_kind != "installer":
+        targets_row.addWidget(win7_cb)
+    targets_row.addWidget(macos_cb)
     targets_row.addStretch(1)
     bld_v.addLayout(targets_row)
     root_layout.addWidget(bld_box)
@@ -1618,8 +1786,10 @@ def _run_tk_compiler_gui(initial_meta: BuildMetadata, build_fn):
 
     is_win = sys.platform == "win32"
     is_mac = sys.platform == "darwin"
-    win11_var = tk.BooleanVar(value=bool(initial_meta.target_win11 and is_win and sys.version_info >= (3, 9)))
-    win7_var = tk.BooleanVar(value=bool(initial_meta.target_win7 and is_win and find_win7_python()))
+    has_win7_tk = bool(is_win and find_win7_python())
+    has_win11_tk = bool(is_win and find_win10_python())
+    win11_var = tk.BooleanVar(value=bool(initial_meta.target_win11 and (has_win11_tk or (initial_meta.target_kind == "installer" and has_win7_tk))))
+    win7_var = tk.BooleanVar(value=bool(initial_meta.target_win7 and has_win7_tk))
     macos_var = tk.BooleanVar(value=bool(initial_meta.target_macos and is_mac))
     chk_frm = tk.Frame(frm)
     chk_frm.grid(row=len(rows), column=0, columnspan=2, sticky="ew", pady=4)
@@ -1630,18 +1800,26 @@ def _run_tk_compiler_gui(initial_meta: BuildMetadata, build_fn):
     tgt_frm = tk.Frame(frm)
     tgt_frm.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="ew", pady=2)
     tk.Label(tgt_frm, text="Compile For:").pack(side=tk.LEFT)
-    tk.Checkbutton(
-        tgt_frm,
-        text="Windows 10/11",
-        variable=win11_var,
-        state=("normal" if (is_win and sys.version_info >= (3, 9)) else "disabled"),
-    ).pack(side=tk.LEFT, padx=6)
-    tk.Checkbutton(
-        tgt_frm,
-        text="Windows 7+",
-        variable=win7_var,
-        state=("normal" if (is_win and find_win7_python()) else "disabled"),
-    ).pack(side=tk.LEFT, padx=6)
+    if initial_meta.target_kind == "installer":
+        tk.Checkbutton(
+            tgt_frm,
+            text="Windows 7/10/11 Universal (.exe)",
+            variable=win11_var,
+            state=("normal" if (has_win11_tk or has_win7_tk) else "disabled"),
+        ).pack(side=tk.LEFT, padx=6)
+    else:
+        tk.Checkbutton(
+            tgt_frm,
+            text="Windows 10/11",
+            variable=win11_var,
+            state=("normal" if has_win11_tk else "disabled"),
+        ).pack(side=tk.LEFT, padx=6)
+        tk.Checkbutton(
+            tgt_frm,
+            text="Windows 7+",
+            variable=win7_var,
+            state=("normal" if has_win7_tk else "disabled"),
+        ).pack(side=tk.LEFT, padx=6)
     tk.Checkbutton(
         tgt_frm,
         text="macOS (.app)",
