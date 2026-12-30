@@ -362,6 +362,7 @@ DEFAULT_PERSONALISATION = {
     "show_change_skin_btn": True,
     "show_java_profile": True,
     "show_xbox_profile": True,
+    "show_xbox_friends": True,
     "show_locator_bar": True,
 }
 
@@ -401,6 +402,7 @@ def save_personalisation_options(options: dict, config: Optional[dict] = None):
             "show_change_skin_btn",
             "show_java_profile",
             "show_xbox_profile",
+            "show_xbox_friends",
             "show_locator_bar",
         )
     }

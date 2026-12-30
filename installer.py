@@ -36,7 +36,7 @@ USER_AGENT = "Python-Latest-Version-Detector"
 CONFIG_FILE = "launcher_config.json"
 LEGACY_UPDATER_CONFIG_FILE = "updater_config.json"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
-DEFAULT_LAUNCHER_VERSION = "v3.4-pre01"
+DEFAULT_LAUNCHER_VERSION = "v3.5-pre02"
 DEFAULT_IS_PRERELEASE = True
 
 
@@ -1173,9 +1173,9 @@ def resolve_option_platform_data(opt_data, platform_key=None, build_type=None, a
     """Resolve Files, Update Ignore Files, Message, Download From & Release Assets dynamically."""
     plat = platform_key or get_platform_key()
     eff_build = normalize_build_type(build_type, download_options=all_options)
-    empty = {"Files": [], "Update Ignore Files": [], "Message": None, "Download From": None, "Release Assets": []}
+    empty = {"Files": [], "Update Ignore Files": [], "Message": None, "Download From": None, "Release Assets": [], "Launch": []}
     if isinstance(opt_data, list):
-        return {"Files": list(opt_data), "Update Ignore Files": [], "Message": None, "Download From": None, "Release Assets": []}
+        return {"Files": list(opt_data), "Update Ignore Files": [], "Message": None, "Download From": None, "Release Assets": [], "Launch": []}
     if not isinstance(opt_data, dict):
         return empty
 
@@ -1233,12 +1233,20 @@ def resolve_option_platform_data(opt_data, platform_key=None, build_type=None, a
     files = list(target.get("Files") or [])
     ignores = list(target.get("Update Ignore Files") or [])
     msg = target.get("Message")
+    raw_launch = target.get("Launch")
+    if isinstance(raw_launch, str):
+        launch_list = [raw_launch.strip()] if raw_launch.strip() else []
+    elif isinstance(raw_launch, (list, tuple)):
+        launch_list = [str(x).strip() for x in raw_launch if str(x).strip()]
+    else:
+        launch_list = []
     return {
         "Files": files,
         "Update Ignore Files": ignores,
         "Message": str(msg).strip() if msg else None,
         "Download From": dl_from,
         "Release Assets": rel_assets,
+        "Launch": launch_list,
     }
 
 
@@ -1251,6 +1259,7 @@ def collect_options_plan_details(download_options, selected_opts=None, platform_
         "messages": [],
         "download_from": None,
         "release_assets": [],
+        "launch": [],
         "build_type": eff_build,
     }
     if not isinstance(download_options, dict) or not download_options:
@@ -1268,6 +1277,7 @@ def collect_options_plan_details(download_options, selected_opts=None, platform_
     ignore_files = []
     messages = []
     release_assets = []
+    launch_targets = []
     download_from = None
     for opt in chosen:
         resolved = resolve_option_platform_data(
@@ -1288,6 +1298,9 @@ def collect_options_plan_details(download_options, selected_opts=None, platform_
         for ra in (resolved.get("Release Assets") or []):
             if ra not in release_assets:
                 release_assets.append(ra)
+        for lt in (resolved.get("Launch") or []):
+            if lt not in launch_targets:
+                launch_targets.append(lt)
         if resolved.get("Download From"):
             download_from = resolved["Download From"]
 
@@ -1297,6 +1310,7 @@ def collect_options_plan_details(download_options, selected_opts=None, platform_
         "messages": messages,
         "download_from": download_from,
         "release_assets": release_assets,
+        "launch": launch_targets,
         "build_type": eff_build,
     }
 
@@ -2189,10 +2203,76 @@ def _configured_relaunch_paths(build_type, download_options=None):
     return [str(p) for p in (plan.get("paths") or []) if p and not str(p).endswith("/")]
 
 
+def _configured_launch_targets(build_type, download_options=None):
+    opts = download_options if isinstance(download_options, dict) and download_options else _load_local_download_options()
+    if not isinstance(opts, dict) or not opts:
+        return []
+    plan = collect_options_plan_details(opts, build_type=build_type)
+    return [str(x) for x in (plan.get("launch") or []) if x]
+
+
+def _clean_subprocess_env():
+    """Return os.environ stripped of PyInstaller _MEI / PYTHONPATH leaks before spawning source Python."""
+    env = os.environ.copy()
+    for k in ("_MEIPASS", "_MEIPASS2", "PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE", "PYINSTALLER_RESET_ENVIRONMENT"):
+        env.pop(k, None)
+    path_val = env.get("PATH") or ""
+    if path_val:
+        sep = os.pathsep
+        cleaned = [p for p in path_val.split(sep) if "_mei" not in p.lower()]
+        env["PATH"] = sep.join(cleaned)
+    return env
+
+
 def _relaunch_installed_app(install_dir, relaunch_script=None, build_type=None, downloaded_assets=None):
-    """Launch installed application using paths configured in download_options.json."""
+    """Launch installed application using Launch targets / paths configured in download_options.json."""
     eff_build = normalize_build_type(build_type)
+    cfg_launch = _configured_launch_targets(eff_build)
     cfg_paths = _configured_relaunch_paths(eff_build)
+    clean_env = _clean_subprocess_env()
+
+    def _spawn_target_path(full_path, base_dir):
+        low = full_path.lower()
+        if os.name != "nt" and not low.endswith((".bat", ".py")):
+            try:
+                os.chmod(full_path, 0o755)
+            except Exception:
+                pass
+        if os.name == "nt" and low.endswith(".bat"):
+            subprocess.Popen(["cmd.exe", "/c", full_path], cwd=base_dir, env=clean_env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+            return True
+        if sys.platform == "darwin" and (low.endswith(".app") or low.endswith(".command") or low.endswith(".sh")):
+            subprocess.Popen(["open", full_path], cwd=base_dir, env=clean_env, start_new_session=True)
+            return True
+        if low.endswith(".sh"):
+            subprocess.Popen(["bash", full_path], cwd=base_dir, env=clean_env, start_new_session=True)
+            return True
+        if low.endswith(".py"):
+            py_bin = _find_system_python()
+            if py_bin:
+                cmd = [py_bin, "-3", full_path] if Path(py_bin).stem.lower() == "py" else [py_bin, full_path]
+                subprocess.Popen(cmd, cwd=base_dir, env=clean_env, start_new_session=(os.name != "nt"))
+                return True
+            return False
+        if os.name == "nt":
+            subprocess.Popen([full_path], cwd=os.path.dirname(full_path), env=clean_env, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+        else:
+            subprocess.Popen([full_path], cwd=os.path.dirname(full_path), env=clean_env, start_new_session=True)
+        return True
+
+    # 1. Prefer explicit "Launch" targets from download_options.json for this platform & build_type
+    for lt in cfg_launch:
+        cand_rels = [lt]
+        base_lt = os.path.basename(lt)
+        stem_lt = os.path.splitext(base_lt)[0]
+        sub_lt = os.path.join(stem_lt, base_lt)
+        if sub_lt not in cand_rels:
+            cand_rels.append(sub_lt)
+        for rel_name in cand_rels:
+            full = os.path.join(install_dir, rel_name.replace("/", os.sep))
+            if os.path.exists(full) and _spawn_target_path(full, install_dir):
+                return True
+
     if eff_build == "compiled":
         candidates = []
         for asset in (downloaded_assets or []):
@@ -2210,17 +2290,7 @@ def _relaunch_installed_app(install_dir, relaunch_script=None, build_type=None, 
 
         for rel_name in candidates:
             full = os.path.join(install_dir, rel_name.replace("/", os.sep))
-            if os.path.exists(full):
-                if os.name == "nt":
-                    subprocess.Popen([full], cwd=os.path.dirname(full), creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
-                elif sys.platform == "darwin" and full.endswith(".app"):
-                    subprocess.Popen(["open", full], cwd=install_dir, start_new_session=True)
-                else:
-                    try:
-                        os.chmod(full, 0o755)
-                    except Exception:
-                        pass
-                    subprocess.Popen([full], cwd=os.path.dirname(full), start_new_session=True)
+            if os.path.exists(full) and _spawn_target_path(full, install_dir):
                 return True
 
     target_relaunch = relaunch_script
@@ -2250,18 +2320,18 @@ def _relaunch_installed_app(install_dir, relaunch_script=None, build_type=None, 
                     except Exception:
                         pass
                 if os.name == "nt":
-                    subprocess.Popen(["cmd.exe", "/c", sp], cwd=cdir, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+                    subprocess.Popen(["cmd.exe", "/c", sp], cwd=cdir, env=clean_env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
                 elif sys.platform == "darwin":
-                    subprocess.Popen(["open", sp], cwd=cdir, start_new_session=True)
+                    subprocess.Popen(["open", sp], cwd=cdir, env=clean_env, start_new_session=True)
                 else:
-                    subprocess.Popen(["bash", sp], cwd=cdir, start_new_session=True)
+                    subprocess.Popen(["bash", sp], cwd=cdir, env=clean_env, start_new_session=True)
                 return True
         launcher_py = os.path.join(install_dir, "launcher.py")
         if os.path.exists(launcher_py):
             py_bin = _find_system_python()
             if py_bin:
                 cmd = [py_bin, "-3", launcher_py] if Path(py_bin).stem.lower() == "py" else [py_bin, launcher_py]
-                subprocess.Popen(cmd, cwd=install_dir, start_new_session=(os.name != "nt"))
+                subprocess.Popen(cmd, cwd=install_dir, env=clean_env, start_new_session=(os.name != "nt"))
                 return True
     return False
 

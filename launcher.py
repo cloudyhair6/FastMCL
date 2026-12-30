@@ -353,6 +353,12 @@ class LauncherGUI(QMainWindow):
         play_tab_layout.setContentsMargins(0, 0, 0, 0)
         play_tab_layout.setSpacing(0)
 
+        # Horizontal splitter: Play controls (left, scrollable) + Console Log (right)
+        self.play_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.play_splitter.setChildrenCollapsible(False)
+        self.play_splitter.setHandleWidth(6)
+        play_tab_layout.addWidget(self.play_splitter, stretch=1)
+
         # Scrollable Play tab viewport so controls never go off-screen on compact or high-DPI displays
         self.play_scroll_area = QScrollArea()
         self.play_scroll_area.setWidgetResizable(True)
@@ -360,7 +366,7 @@ class LauncherGUI(QMainWindow):
         self.play_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.play_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         _enable_smooth_scroll(self.play_scroll_area)
-        play_tab_layout.addWidget(self.play_scroll_area, stretch=1)
+        self.play_splitter.addWidget(self.play_scroll_area)
 
         # Collapsible Top Banner toggle container (embedded inline in main toolbar to save vertical space)
         self.layout_toggle_bar = QWidget()
@@ -566,17 +572,37 @@ class LauncherGUI(QMainWindow):
             self.step_progress_bar.setFormat("Loading profile and textures... (%p%)")
         QTimer.singleShot(0, self.update_profile_banner)
 
-        # Console Output
-        self.results_text = QTextEdit()
-        self.results_text.setReadOnly(True)
-        self.results_text.setVisible(self.show_console)
+        # Console Output (docked along the right side of the Play tab)
+        self.console_panel = QWidget()
+        self.console_panel.setMinimumWidth(260)
+        console_v = QVBoxLayout(self.console_panel)
+        console_v.setContentsMargins(6, 4, 6, 4)
+        console_v.setSpacing(4)
+        console_hdr = QHBoxLayout()
+        console_hdr.setContentsMargins(0, 0, 0, 0)
+        console_title = QLabel("Console Log")
+        console_title.setStyleSheet("font-weight: bold;")
+        console_hdr.addWidget(console_title)
+        console_hdr.addStretch(1)
         self.log_window = None
         self.pop_log_btn = QPushButton("Pop Out Log")
         self.pop_log_btn.setToolTip("Show the log in its own window")
         self.pop_log_btn.clicked.connect(self.toggle_log_popout)
         self.pop_log_btn.setVisible(self.show_console)
-        self.center_layout.addWidget(self.pop_log_btn, alignment=Qt.AlignmentFlag.AlignRight)
-        self.center_layout.addWidget(self.results_text, stretch=1000)
+        console_hdr.addWidget(self.pop_log_btn)
+        console_v.addLayout(console_hdr)
+
+        self.results_text = QTextEdit()
+        self.results_text.setReadOnly(True)
+        self.results_text.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.results_text.setVisible(self.show_console)
+        console_v.addWidget(self.results_text, stretch=1)
+
+        self.console_panel.setVisible(self.show_console)
+        self.play_splitter.addWidget(self.console_panel)
+        self.play_splitter.setStretchFactor(0, 3)
+        self.play_splitter.setStretchFactor(1, 2)
+        self.play_splitter.setSizes([660, 340])
 
         # Status Label & Warning Label (grouped cleanly inside play_launch_card)
         initial_status = (
@@ -631,7 +657,8 @@ class LauncherGUI(QMainWindow):
         
         # Responsive minimum width guard + flexible trailing stretch
         self.dummy_width_widget = QWidget()
-        self.dummy_width_widget.setFixedSize(520, 0)
+        self.dummy_width_widget.setMinimumWidth(480)
+        self.dummy_width_widget.setFixedHeight(0)
         self.center_layout.addWidget(self.dummy_width_widget)
         self.center_layout.addStretch(1)
 
@@ -2498,6 +2525,8 @@ class LauncherGUI(QMainWindow):
     def update_profile_banner(self):
         if getattr(self, "_is_closing", False):
             return
+        seq = getattr(self, "_banner_build_seq", 0) + 1
+        self._banner_build_seq = seq
         # Clear existing banner and immediately clear self.banner_widget reference
         # so QApplication.processEvents() inside banner_progress cannot touch a deleted C++ widget
         self._clear_banner_widget()
@@ -2505,6 +2534,8 @@ class LauncherGUI(QMainWindow):
         auth_data = get_auth_cache()
         if auth_data:
             def banner_progress(percent, msg):
+                if getattr(self, "_banner_build_seq", 0) != seq or getattr(self, "_is_closing", False):
+                    return
                 if getattr(self, "is_authenticating", False):
                     mapped = 80.0 + (max(0.0, min(100.0, float(percent))) / 100.0) * 18.0
                     self._update_auth_progress(mapped, msg)
@@ -2520,7 +2551,18 @@ class LauncherGUI(QMainWindow):
                 self.status_label.setText(msg)
                 QApplication.processEvents()
 
-            self.banner_widget = ProfileBannerWidget(auth_data, self, progress_callback=banner_progress)
+            bw = ProfileBannerWidget(auth_data, self, progress_callback=banner_progress)
+            if getattr(self, "_banner_build_seq", 0) != seq or getattr(self, "_is_closing", False):
+                try:
+                    if hasattr(bw, "pause_for_game"):
+                        bw.pause_for_game()
+                    bw.deleteLater()
+                except Exception:
+                    pass
+                return
+            # Re-clear right before inserting so concurrent calls can never leave two banners stacked
+            self._clear_banner_widget()
+            self.banner_widget = bw
             if not getattr(self, "_banner_collapsed", False):
                 h = self.banner_widget.sizeHint()
                 if h.isValid() and h.height() > 0:
@@ -2584,13 +2626,19 @@ class LauncherGUI(QMainWindow):
 
     def _apply_console_visibility(self):
         popped = bool(self.log_window and self.log_window.isVisible())
-        self.results_text.setVisible(self.show_console and not popped)
+        docked_visible = self.show_console and not popped
+        if hasattr(self, "console_panel"):
+            self.console_panel.setVisible(docked_visible)
+        self.results_text.setVisible(docked_visible)
         self.pop_log_btn.setVisible(self.show_console)
         self.pop_log_btn.setText("Dock Log" if popped else "Pop Out Log")
+        if docked_visible and hasattr(self, "play_splitter"):
+            sizes = self.play_splitter.sizes()
+            if len(sizes) == 2 and sizes[1] < 220:
+                total_w = max(900, self.width())
+                self.play_splitter.setSizes([int(total_w * 0.62), int(total_w * 0.38)])
         self.update_window_size()
-        if not self.results_text.isVisible():
-            self.resize(self.width(), self.sizeHint().height())  # collapse the space the console used
-        else:
+        if docked_visible:
             self._refresh_console_log()
 
     def toggle_log_popout(self):
@@ -2879,7 +2927,7 @@ class LauncherGUI(QMainWindow):
             pol = QSizePolicy.Policy.Preferred if on_profiles_tab else QSizePolicy.Policy.Ignored
             self._profiles_tab_widget.setSizePolicy(pol, pol)
 
-        for w_name in ("top_banner_wrapper", "center_panel", "play_scroll_area", "play_tab_widget", "_profiles_tab_widget", "main_tabs", "central_widget"):
+        for w_name in ("top_banner_wrapper", "center_panel", "console_panel", "play_scroll_area", "play_splitter", "play_tab_widget", "_profiles_tab_widget", "main_tabs", "central_widget"):
             w = getattr(self, w_name, None)
             if w is not None:
                 w.updateGeometry()
@@ -2901,9 +2949,10 @@ class LauncherGUI(QMainWindow):
         play_tab_hint = self.play_tab_widget.minimumSizeHint() if hasattr(self, "play_tab_widget") else mhint
         chrome_h = max(72, mhint.height() - play_tab_hint.height())
         banner_effectively_hidden = (not self._has_active_banner()) or bool(getattr(self, "_banner_collapsed", False))
+        console_shown = bool(hasattr(self, "console_panel") and self.console_panel.isVisible())
 
-        raw_w = max(640, center_hint.width() + 40, mhint.width())
-        if banner_effectively_hidden and not self.results_text.isVisible():
+        raw_w = max(640, center_hint.width() + 40 + (320 if console_shown else 0), mhint.width())
+        if banner_effectively_hidden and not console_shown:
             raw_h = max(290, min(center_hint.height() + chrome_h, 430))
         else:
             raw_h = max(500, center_hint.height() + chrome_h)
@@ -2919,23 +2968,24 @@ class LauncherGUI(QMainWindow):
         if not hasattr(self, 'dummy_width_widget'):
             return  # UI still being constructed
         console_shown = self.results_text.isVisible()
-        self.results_text.setMinimumHeight(90 if console_shown else 0)
+        self.results_text.setMinimumHeight(140 if console_shown else 0)
         self.setMaximumHeight(16777215)
         self._sync_banner_visibility_and_toggle()
         self._lock_banner_minimum()
         max_w, max_h, avail = self._available_screen_window_budget()
         min_w, min_h, mhint = self._compute_layout_minimums()
         self.setMinimumSize(min_w, min_h)
-        if shrink_to_fit:
-            self._pending_shrink_fit = True
-            target_w = min(max_w, min_w)
-            target_h = min(max_h, max(min_h, mhint.height()))
-            self.resize(target_w, target_h)
-        else:
-            target_w = min(max_w, max(self.width(), min_w))
-            target_h = min(max_h, max(self.height(), mhint.height()))
-            self.resize(target_w, target_h)
-        self._keep_window_within_screen(avail)
+        if not (self.isMaximized() or self.isFullScreen()):
+            if shrink_to_fit:
+                self._pending_shrink_fit = True
+                target_w = min(max_w, min_w)
+                target_h = min(max_h, max(min_h, mhint.height()))
+                self.resize(target_w, target_h)
+            else:
+                target_w = min(max_w, max(self.width(), min_w))
+                target_h = min(max_h, max(self.height(), mhint.height()))
+                self.resize(target_w, target_h)
+            self._keep_window_within_screen(avail)
 
         # Re-measure once banner/tabs settle while preserving collapsed dimensions & screen bounds
         if not getattr(self, "_min_remeasure_pending", False):
@@ -2951,11 +3001,12 @@ class LauncherGUI(QMainWindow):
                     mx_w, mx_h, av = self._available_screen_window_budget()
                     mw, mh, h = self._compute_layout_minimums()
                     self.setMinimumSize(mw, mh)
-                    if do_shrink:
-                        self.resize(min(mx_w, mw), min(mx_h, max(mh, h.height())))
-                    else:
-                        self.resize(min(mx_w, max(self.width(), mw)), min(mx_h, max(self.height(), h.height())))
-                    self._keep_window_within_screen(av)
+                    if not (self.isMaximized() or self.isFullScreen()):
+                        if do_shrink:
+                            self.resize(min(mx_w, mw), min(mx_h, max(mh, h.height())))
+                        else:
+                            self.resize(min(mx_w, max(self.width(), mw)), min(mx_h, max(self.height(), h.height())))
+                        self._keep_window_within_screen(av)
                 except RuntimeError:
                     pass
             QTimer.singleShot(400, _again)
@@ -3254,7 +3305,8 @@ class LauncherGUI(QMainWindow):
             card.setObjectName("profilePreviewCard")
             card.setFixedHeight(50)
             card.setMinimumWidth(185)
-            card.setMaximumWidth(260)
+            card.setMaximumWidth(340)
+            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             card.setStyleSheet(
                 f"QFrame#profilePreviewCard {{ background: {bg}; border: {'2px' if is_active else '1px'} solid {border}; border-radius: 8px; }}"
             )
@@ -4095,6 +4147,15 @@ class LauncherGUI(QMainWindow):
                 self.log("[System] Waiting for user to complete Microsoft login in popup window...")
                 self._update_auth_progress(25.0, "Waiting for Microsoft verification...")
                 self.open_browser(url, login_hint=hint, user_code=code, mode="device_code")
+            elif obj.get("status") == "needs_mc_profile_creation":
+                self._cleanup_browser()
+                self.log("[System] Microsoft account owns Minecraft: Java Edition, but has no Java profile yet.")
+                self._update_auth_progress(68.0, "Choose a Minecraft username to create your profile...")
+                QTimer.singleShot(0, lambda: self._prompt_create_minecraft_profile())
+            elif obj.get("status") == "mc_profile_create_error":
+                err_txt = str(obj.get("details") or "Could not create Minecraft profile.")
+                self.log(f"[Error] {err_txt}")
+                QTimer.singleShot(0, lambda m=err_txt: self._prompt_create_minecraft_profile(initial_error=m))
             elif "mc_username" in obj:
                 if getattr(self, "_pending_login_hint", None) and not obj.get("msa_email"):
                     obj["msa_email"] = self._pending_login_hint
@@ -4128,6 +4189,77 @@ class LauncherGUI(QMainWindow):
         self.login_btn.setVisible(False)
         self.update_profile_banner()
         self.log(f"[Success] Authenticated as {obj['mc_username']}")
+
+    def _prompt_create_minecraft_profile(self, initial_error: Optional[str] = None):
+        """Prompt user to choose a Java Edition username when they own Minecraft but never created a profile."""
+        proc = getattr(self, "process", None)
+        if not proc:
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Create Minecraft: Java Edition Profile")
+        dlg.setMinimumWidth(440)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
+
+        info_lbl = QLabel(
+            "Your Microsoft account owns <b>Minecraft: Java Edition</b>, but doesn't have a "
+            "Java Edition username/profile yet (this happens if you've never opened the official "
+            "Minecraft Launcher before).<br><br>"
+            "Enter your desired in-game Minecraft username to create it now:"
+        )
+        info_lbl.setWordWrap(True)
+        v.addWidget(info_lbl)
+
+        err_lbl = QLabel(initial_error or "")
+        err_lbl.setWordWrap(True)
+        err_lbl.setStyleSheet("color: #ff6b6b; font-weight: bold;")
+        err_lbl.setVisible(bool(initial_error))
+        v.addWidget(err_lbl)
+
+        name_edit = QLineEdit()
+        name_edit.setMaxLength(16)
+        name_edit.setPlaceholderText("3-16 characters (letters, numbers, _)")
+        v.addWidget(name_edit)
+
+        hint_lbl = QLabel("Allowed: 3-16 characters using A-Z, 0-9, and _ only.")
+        hint_lbl.setStyleSheet("color: #888; font-size: 11px;")
+        v.addWidget(hint_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        create_btn = QPushButton("Create Profile")
+        create_btn.setDefault(True)
+        create_btn.setEnabled(False)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(create_btn)
+        v.addLayout(btn_row)
+
+        def _validate(txt: str):
+            ok = bool(re.fullmatch(r"[A-Za-z0-9_]{3,16}", txt.strip()))
+            create_btn.setEnabled(ok)
+
+        name_edit.textChanged.connect(_validate)
+        create_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
+        name_edit.setFocus()
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            chosen = name_edit.text().strip()
+            self.log(f"[System] Creating Minecraft: Java Edition profile '{chosen}'...")
+            self._update_auth_progress(72.0, f"Creating Minecraft profile '{chosen}'...")
+            try:
+                proc.write((json.dumps({"create_profile": True, "profile_name": chosen}) + "\n").encode("utf-8"))
+            except Exception as e:
+                self.log(f"[Error] Failed to send profile creation request: {e}")
+        else:
+            try:
+                proc.write(b'{"cancel": true}\n')
+                proc.closeWriteChannel()
+            except Exception:
+                pass
 
     def handle_stderr(self):
         if not self.process: return
@@ -4176,12 +4308,20 @@ class LauncherGUI(QMainWindow):
             self.setWindowTitle("FastMCL")
             self.log("[Error] Authentication failed or cancelled.")
             last_err = str(getattr(self, "_last_auth_error_details", "") or "")
-            if "does not have a Minecraft: Java Edition profile" in last_err or "minecraft/profile" in last_err:
-                self.status_label.setText("No Minecraft: Java Edition profile found on this Microsoft account.")
-                self.show_progress_error("Authentication", "No Minecraft: Java Edition profile on this account")
+            if any(
+                tok in last_err
+                for tok in (
+                    "does not own Minecraft: Java Edition",
+                    "owns Minecraft: Bedrock Edition only",
+                    "does not have a Minecraft: Java Edition profile",
+                    "minecraft/profile",
+                )
+            ):
+                self.status_label.setText("This Microsoft account does not own Minecraft: Java Edition.")
+                self.show_progress_error("Authentication", "Minecraft: Java Edition not found on this account")
                 QMessageBox.warning(
                     self,
-                    "Minecraft: Java Edition Profile Not Found",
+                    "Minecraft: Java Edition Not Found",
                     last_err,
                 )
             else:

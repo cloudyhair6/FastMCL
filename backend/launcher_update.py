@@ -72,7 +72,7 @@ OWNER = "cloudyhair6"
 REPO = "FastMCL"
 USER_AGENT = "Python-Latest-Version-Detector"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
-DEFAULT_LAUNCHER_VERSION = "v3.4-pre01"
+DEFAULT_LAUNCHER_VERSION = "v3.5-pre02"
 DEFAULT_IS_PRERELEASE = True
 
 
@@ -1261,9 +1261,9 @@ def resolve_option_platform_data(
     """Resolve Files, Update Ignore Files, Message, Download From & Release Assets dynamically."""
     plat = platform_key or get_platform_key()
     bt = normalize_build_type(build_type, download_options=all_options)
-    empty = {"Files": [], "Update Ignore Files": [], "Message": None, "Download From": None, "Release Assets": []}
+    empty = {"Files": [], "Update Ignore Files": [], "Message": None, "Download From": None, "Release Assets": [], "Launch": []}
     if isinstance(opt_data, list):
-        return {"Files": list(opt_data), "Update Ignore Files": [], "Message": None, "Download From": None, "Release Assets": []}
+        return {"Files": list(opt_data), "Update Ignore Files": [], "Message": None, "Download From": None, "Release Assets": [], "Launch": []}
     if not isinstance(opt_data, dict):
         return empty
 
@@ -1320,12 +1320,20 @@ def resolve_option_platform_data(
     files = list(target.get("Files") or [])
     ignores = list(target.get("Update Ignore Files") or [])
     msg = target.get("Message")
+    raw_launch = target.get("Launch")
+    if isinstance(raw_launch, str):
+        launch_list = [raw_launch.strip()] if raw_launch.strip() else []
+    elif isinstance(raw_launch, (list, tuple)):
+        launch_list = [str(x).strip() for x in raw_launch if str(x).strip()]
+    else:
+        launch_list = []
     return {
         "Files": files,
         "Update Ignore Files": ignores,
         "Message": str(msg).strip() if msg else None,
         "Download From": dl_from,
         "Release Assets": rel_assets,
+        "Launch": launch_list,
     }
 
 
@@ -1342,6 +1350,7 @@ def collect_options_plan_details(
         "messages": [],
         "download_from": None,
         "release_assets": [],
+        "launch": [],
         "build_type": bt,
     }
     if not isinstance(download_options, dict) or not download_options:
@@ -1359,6 +1368,7 @@ def collect_options_plan_details(
     ignore_files: list[str] = []
     messages: list[str] = []
     release_assets: list[str] = []
+    launch_targets: list[str] = []
     download_from = None
     for opt in chosen:
         resolved = resolve_option_platform_data(
@@ -1379,6 +1389,9 @@ def collect_options_plan_details(
         for ra in (resolved.get("Release Assets") or []):
             if ra not in release_assets:
                 release_assets.append(ra)
+        for lt in (resolved.get("Launch") or []):
+            if lt not in launch_targets:
+                launch_targets.append(lt)
         if resolved.get("Download From"):
             download_from = resolved["Download From"]
 
@@ -1388,6 +1401,7 @@ def collect_options_plan_details(
         "messages": messages,
         "download_from": download_from,
         "release_assets": release_assets,
+        "launch": launch_targets,
         "build_type": bt,
     }
 
@@ -1899,15 +1913,24 @@ def _find_system_python() -> str | None:
     return None
 
 
-def detect_relaunch_script(install_dir: Path | str | None = None, build_type: str | None = None) -> str | None:
+def detect_relaunch_script(install_dir: Path | str | None = None, build_type: str | None = None, download_options: dict | None = None) -> str | None:
     """Return the platform-appropriate relaunch binary or setup-start script configured in download_options.json."""
     base = Path(install_dir) if install_dir else ROOT_DIR
     bt = normalize_build_type(build_type if build_type is not None else load_config(base).get("build_type"))
-    local_opts = _load_local_download_options()
+    local_opts = download_options if isinstance(download_options, dict) and download_options else _load_local_download_options()
     cfg_paths: list[str] = []
+    cfg_launch: list[str] = []
     if isinstance(local_opts, dict) and local_opts:
         plan = collect_options_plan_details(local_opts, build_type=bt)
         cfg_paths = [str(p) for p in (plan.get("paths") or []) if p and not str(p).endswith("/")]
+        cfg_launch = [str(x) for x in (plan.get("launch") or []) if x]
+
+    for lt in cfg_launch:
+        base_lt = os.path.basename(lt)
+        stem_lt = os.path.splitext(base_lt)[0]
+        for rel in (lt, f"{stem_lt}/{base_lt}"):
+            if (base / rel).exists():
+                return rel
 
     if bt != "source":
         candidates: list[str] = []
@@ -1940,18 +1963,32 @@ def detect_relaunch_script(install_dir: Path | str | None = None, build_type: st
     return None
 
 
+def _clean_subprocess_env() -> dict[str, str]:
+    """Return os.environ stripped of PyInstaller _MEI / PYTHONPATH leaks before spawning source Python."""
+    env = os.environ.copy()
+    for k in ("_MEIPASS", "_MEIPASS2", "PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE", "PYINSTALLER_RESET_ENVIRONMENT"):
+        env.pop(k, None)
+    path_val = env.get("PATH") or ""
+    if path_val:
+        sep = os.pathsep
+        cleaned = [p for p in path_val.split(sep) if "_mei" not in p.lower()]
+        env["PATH"] = sep.join(cleaned)
+    return env
+
+
 def _launch_relaunch_target(install_dir: str, relaunch_script: str | None = None):
     candidate_dirs = [install_dir, os.path.dirname(install_dir), os.getcwd()]
+    clean_env = _clean_subprocess_env()
     if relaunch_script:
         for cdir in candidate_dirs:
             sp = os.path.join(cdir, relaunch_script.replace("/", os.sep))
             if os.path.exists(sp):
                 sp_low = sp.lower()
                 if sp_low.endswith(".exe"):
-                    subprocess.Popen([sp], cwd=os.path.dirname(sp), creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+                    subprocess.Popen([sp], cwd=os.path.dirname(sp), env=clean_env, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
                     return True
                 if sp_low.endswith(".app") and sys.platform == "darwin":
-                    subprocess.Popen(["open", sp], cwd=cdir, start_new_session=True)
+                    subprocess.Popen(["open", sp], cwd=cdir, env=clean_env, start_new_session=True)
                     return True
                 if os.name != "nt" and not sp_low.endswith((".bat", ".py")):
                     try:
@@ -1962,17 +1999,18 @@ def _launch_relaunch_target(install_dir: str, relaunch_script: str | None = None
                     subprocess.Popen(
                         ["cmd.exe", "/c", sp],
                         cwd=cdir,
+                        env=clean_env,
                         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
                     )
                     return True
                 if sys.platform == "darwin" and sp_low.endswith((".command", ".sh")):
-                    subprocess.Popen(["open", sp], cwd=cdir, start_new_session=True)
+                    subprocess.Popen(["open", sp], cwd=cdir, env=clean_env, start_new_session=True)
                     return True
                 if sp_low.endswith(".sh"):
-                    subprocess.Popen(["bash", sp], cwd=cdir, start_new_session=True)
+                    subprocess.Popen(["bash", sp], cwd=cdir, env=clean_env, start_new_session=True)
                     return True
                 if os.name != "nt":
-                    subprocess.Popen([sp], cwd=os.path.dirname(sp), start_new_session=True)
+                    subprocess.Popen([sp], cwd=os.path.dirname(sp), env=clean_env, start_new_session=True)
                     return True
 
     launcher_py = os.path.join(install_dir, "launcher.py")
@@ -1980,7 +2018,7 @@ def _launch_relaunch_target(install_dir: str, relaunch_script: str | None = None
         py_bin = _find_system_python()
         if py_bin:
             cmd = [py_bin, "-3", launcher_py] if Path(py_bin).stem.lower() == "py" else [py_bin, launcher_py]
-            subprocess.Popen(cmd, cwd=install_dir, start_new_session=(os.name != "nt"))
+            subprocess.Popen(cmd, cwd=install_dir, env=clean_env, start_new_session=(os.name != "nt"))
             return True
     return False
 
@@ -1992,6 +2030,7 @@ def run_update_check(
     channel: str | None = None,
     build_type: str | None = None,
     relaunch: bool = True,
+    progress_cb=None,
 ):
     """Download an update or downgrade (from GitHub Release Assets or Repo Tree) without requiring installer.py."""
     ensure_system_certificates()
@@ -2007,6 +2046,8 @@ def run_update_check(
     if not ver:
         return False
 
+    if progress_cb:
+        progress_cb(0, 1, f"Resolving update {ver}...")
     rel_info = get_release_for_tag(ver) if target_version else None
     download_options = fetch_download_options(ver, release_info=rel_info)
     if not download_options:
@@ -2091,7 +2132,7 @@ def run_update_check(
         return False
 
     try:
-        perform_download_concurrently(files, ver, install_dir, assets=assets, ignore_files=ignore_files)
+        perform_download_concurrently(files, ver, install_dir, progress_cb=progress_cb, assets=assets, ignore_files=ignore_files)
     except Exception as e:
         print(f"[Error] Update download failed for {ver}: {e}", file=sys.stderr, flush=True)
         return False
@@ -2120,12 +2161,32 @@ def run_update_check(
             pass
 
     if relaunch:
-        target_script = relaunch_script
+        detected_script = detect_relaunch_script(install_dir, build_type=eff_build_type, download_options=download_options)
+        target_script = detected_script or relaunch_script
         if target_script and not (Path(install_dir) / target_script.replace("/", os.sep)).exists():
             target_script = None
-        target_script = target_script or detect_relaunch_script(install_dir, build_type=eff_build_type)
         _launch_relaunch_target(install_dir, target_script)
     return True
+
+
+def _linkify_github_issues(text: str, owner: str = OWNER, repo: str = REPO) -> str:
+    """Convert GitHub issue/PR references like `#1` into clickable Markdown links without touching code spans."""
+    if not text or "#" not in text:
+        return text
+    issue_base = f"https://github.com/{owner}/{repo}/issues"
+    parts = re.split(r"(`[^`]+`|\[[^\]]+\]\([^)]+\))", text)
+    out = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+            continue
+        linked = re.sub(
+            r"(?<![&#A-Za-z0-9_/\[])#(\d+)\b(?![A-Za-z0-9_\]])",
+            lambda m: f"[#{m.group(1)}]({issue_base}/{m.group(1)})",
+            part,
+        )
+        out.append(linked)
+    return "".join(out)
 
 
 def build_changelog_markdown(old_version: str, new_version: str, is_downgrade: bool | None = None) -> str:
@@ -2158,15 +2219,16 @@ def build_changelog_markdown(old_version: str, new_version: str, is_downgrade: b
         if not msg:
             continue
         msg_lines = msg.splitlines()
-        first_line = msg_lines[0].strip()
+        first_line = _linkify_github_issues(msg_lines[0].strip())
         lines.append(f"### {first_line}")
         body_lines = [ln.strip() for ln in msg_lines[1:] if ln.strip()]
         if body_lines:
             for bline in body_lines:
-                if bline.startswith(("-", "*", "•")):
-                    lines.append(f"{bline}")
+                bline_linked = _linkify_github_issues(bline)
+                if bline_linked.startswith(("-", "*", "•")):
+                    lines.append(f"{bline_linked}")
                 else:
-                    lines.append(f"- {bline}")
+                    lines.append(f"- {bline_linked}")
         lines.append("")
 
     return title + "\n".join(lines).strip() + "\n"
@@ -2911,6 +2973,7 @@ class UpdateController:
 
             common_flags = [
                 "--update-check",
+                "--update-gui",
                 "--install-dir",
                 str(ROOT_DIR),
                 "--channel",
@@ -3050,6 +3113,96 @@ def _schedule_temp_binary_cleanup(bin_path: str):
     _schedule_temp_cleanup(bin_path, is_dir=False)
 
 
+def run_update_check_gui(
+    install_dir=None,
+    relaunch_script=None,
+    target_version: str | None = None,
+    channel: str | None = None,
+    build_type: str | None = None,
+    relaunch: bool = True,
+) -> bool:
+    """Run update/downgrade with a visible Qt progress window (falling back to headless if Qt unavailable)."""
+    if not HAS_QT:
+        return run_update_check(
+            install_dir=install_dir,
+            relaunch_script=relaunch_script,
+            target_version=target_version,
+            channel=channel,
+            build_type=build_type,
+            relaunch=relaunch,
+        )
+
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    dlg = QWidget()
+    dlg.setWindowTitle("FastMCL Updater")
+    dlg.setFixedSize(480, 145)
+    v = QVBoxLayout(dlg)
+    v.setContentsMargins(18, 16, 18, 16)
+    v.setSpacing(10)
+
+    title_lbl = QLabel(f"Updating FastMCL{f' to {target_version}' if target_version else ''}...")
+    title_lbl.setStyleSheet("font-size: 13px; font-weight: bold;")
+    v.addWidget(title_lbl)
+
+    status_lbl = QLabel("Preparing update...")
+    status_lbl.setWordWrap(True)
+    v.addWidget(status_lbl)
+
+    pbar = QProgressBar()
+    pbar.setRange(0, 1000)
+    pbar.setValue(0)
+    v.addWidget(pbar)
+
+    result_box = {"ok": False}
+
+    class _UpdateWorker(QThread):
+        prog_sig = pyqtSignal(int, int, str)
+        done_sig = pyqtSignal(bool)
+
+        def run(self_w):
+            def _on_p(cur, total, msg):
+                self_w.prog_sig.emit(int(cur or 0), max(1, int(total or 1)), str(msg or ""))
+
+            ok_res = run_update_check(
+                install_dir=install_dir,
+                relaunch_script=relaunch_script,
+                target_version=target_version,
+                channel=channel,
+                build_type=build_type,
+                relaunch=relaunch,
+                progress_cb=_on_p,
+            )
+            self_w.done_sig.emit(bool(ok_res))
+
+    worker = _UpdateWorker(dlg)
+
+    def _on_prog(cur: int, total: int, msg: str):
+        val = max(0, min(1000, int(round((cur / total) * 1000))))
+        pbar.setValue(val)
+        if msg:
+            status_lbl.setText(msg)
+
+    def _on_done(ok: bool):
+        result_box["ok"] = ok
+        if not ok:
+            QMessageBox.critical(
+                dlg,
+                "Update Failed",
+                f"Failed to install update {target_version or ''}.\n"
+                "Please check your internet connection or try again later.",
+            )
+        dlg.close()
+        app.quit()
+
+    worker.prog_sig.connect(_on_prog)
+    worker.done_sig.connect(_on_done)
+    dlg.show()
+    worker.start()
+    app.exec() if QT_API == 6 else app.exec_()
+    worker.wait()
+    return result_box["ok"]
+
+
 def run_cli(argv: list[str] | None = None):
     import argparse
     parser = argparse.ArgumentParser(
@@ -3070,7 +3223,8 @@ Examples:
     parser.add_argument("--list-versions", action="store_true", help="List available versions (excluding Old Ignore versions)")
     parser.add_argument("--requirements", action="store_true", help="Check installed Python packages against backend/requirements.txt")
     parser.add_argument("--version", action="store_true", help="Display current launcher version")
-    parser.add_argument("--update-check", action="store_true", help="Perform silent update/downgrade download")
+    parser.add_argument("--update-check", action="store_true", help="Perform update/downgrade download")
+    parser.add_argument("--update-gui", action="store_true", help="Show graphical progress window while updating")
     parser.add_argument("--channel", type=str, default=None, help="Release channel: stable or prerelease")
     parser.add_argument("--build-type", type=str, default=None, help="Build format: source or compiled")
     parser.add_argument("--target-version", type=str, default=None, help="Specific release tag to install/downgrade to")
@@ -3094,7 +3248,8 @@ Examples:
     exit_code = 0
     try:
         if args.update_check:
-            ok = run_update_check(
+            fn = run_update_check_gui if args.update_gui else run_update_check
+            ok = fn(
                 args.install_dir,
                 args.relaunch,
                 target_version=args.target_version,

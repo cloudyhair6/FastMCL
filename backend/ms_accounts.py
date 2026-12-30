@@ -33,6 +33,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -88,6 +89,8 @@ XBL_XSTS_AUTH_URL = "https://xsts.auth.xboxlive.com/xsts/authorize"
 MC_LOGIN_WITH_XBOX_URL = "https://api.minecraftservices.com/authentication/login_with_xbox"
 MC_LAUNCHER_LOGIN_URL = "https://api.minecraftservices.com/launcher/login"
 MC_PROFILE_URL = "https://api.minecraftservices.com/minecraft/profile"
+MC_ENTITLEMENTS_URL = "https://api.minecraftservices.com/entitlements/mcstore"
+MC_NAME_AVAILABLE_URL = "https://api.minecraftservices.com/minecraft/profile/name/{name}/available"
 
 XBL_RELYING_PARTY = "http://xboxlive.com"
 MC_XSTS_RELYING_PARTY = "rp://api.minecraftservices.com/"
@@ -1689,7 +1692,172 @@ class PurePythonAuthFlow:
                 if attempt == 1 or getattr(self, "_last_msa_was_interactive", False):
                     raise
 
-    # --- Minecraft Java Token & Profile ---
+    # --- Minecraft Java Ownership, Profile Creation & Token ---
+    def check_minecraft_java_entitlement(self, mc_token: str) -> tuple[bool, list[str]]:
+        """Check Mojang mcstore entitlements to distinguish missing ownership from uncreated Java profile."""
+        try:
+            resp = self.session.get(
+                MC_ENTITLEMENTS_URL,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "MinecraftLauncher/2.2.10675",
+                    "Authorization": f"Bearer {mc_token}",
+                },
+                timeout=15,
+            )
+            if not resp.ok:
+                return False, []
+            data = resp.json() or {}
+            names = [
+                str(item.get("name") or "").strip()
+                for item in (data.get("items") or [])
+                if isinstance(item, dict) and item.get("name")
+            ]
+            has_java = any(n in ("product_minecraft", "game_minecraft") for n in names)
+            return has_java, names
+        except Exception:
+            return False, []
+
+    def create_minecraft_java_profile(self, mc_token: str, profile_name: str) -> dict:
+        """Create a Minecraft: Java Edition profile/username via Mojang's official API."""
+        clean_name = str(profile_name or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", clean_name):
+            raise ValueError(
+                "Minecraft usernames must be 3-16 characters and use only letters, numbers, and underscores (_)."
+            )
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "MinecraftLauncher/2.2.10675",
+            "Authorization": f"Bearer {mc_token}",
+        }
+        try:
+            chk = self.session.get(
+                MC_NAME_AVAILABLE_URL.format(name=urllib.parse.quote(clean_name)),
+                headers=headers,
+                timeout=15,
+            )
+            if chk.ok:
+                status = str((chk.json() or {}).get("status") or "").strip().upper()
+                if status == "DUPLICATE":
+                    raise ValueError(f"Username '{clean_name}' is already taken. Please choose another.")
+                if status == "NOT_ALLOWED":
+                    raise ValueError(f"Username '{clean_name}' is not allowed by Minecraft. Please choose another.")
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
+        create_resp = self.session.post(
+            MC_PROFILE_URL,
+            headers=headers,
+            json={"profileName": clean_name},
+            timeout=15,
+        )
+        if not create_resp.ok:
+            err_msg = ""
+            try:
+                err_json = create_resp.json() or {}
+                err_msg = str(err_json.get("errorMessage") or err_json.get("error") or "").strip()
+            except Exception:
+                err_msg = ""
+            if create_resp.status_code == 409 or "duplicate" in err_msg.lower() or "taken" in err_msg.lower():
+                raise ValueError(f"Username '{clean_name}' is already taken. Please choose another.")
+            if create_resp.status_code == 400:
+                raise ValueError(err_msg or f"Username '{clean_name}' is invalid or not allowed.")
+            if create_resp.status_code == 429:
+                raise ValueError("Too many profile creation attempts. Please wait a moment and try again.")
+            create_resp.raise_for_status()
+
+        created = {}
+        try:
+            created = create_resp.json() or {}
+        except Exception:
+            created = {}
+        if created.get("id") and created.get("name"):
+            return created
+        prof_resp = self.session.get(MC_PROFILE_URL, headers=headers, timeout=15)
+        prof_resp.raise_for_status()
+        return prof_resp.json()
+
+    def _handle_missing_mc_profile(self, mc_token: str) -> dict:
+        """Handle HTTP 404 from /minecraft/profile by checking ownership and offering in-launcher creation."""
+        has_java, entitlements = self.check_minecraft_java_entitlement(mc_token)
+        if not has_java:
+            self.mca_cache.set_cached_partial({"mca": None})
+            if "product_minecraft_bedrock" in entitlements:
+                raise RuntimeError(
+                    "This Microsoft account owns Minecraft: Bedrock Edition only, not Minecraft: Java Edition "
+                    "(no Java Edition entitlement found). Please sign into the Microsoft account that owns Minecraft: Java Edition."
+                )
+            raise RuntimeError(
+                "This Microsoft account does not own Minecraft: Java Edition (no Minecraft entitlement found). "
+                "Make sure you signed into the Microsoft account that owns Minecraft: Java Edition, "
+                "or check that your Xbox Game Pass subscription is active."
+            )
+
+        if self.silent_only:
+            self.mca_cache.set_cached_partial({"mca": None})
+            raise RuntimeError(
+                "This Microsoft account owns Minecraft: Java Edition, but has not created a Java Edition profile/username yet."
+            )
+
+        if self.is_json:
+            print(
+                json.dumps({
+                    "status": "needs_mc_profile_creation",
+                    "owns_minecraft": True,
+                    "entitlements": entitlements,
+                }),
+                flush=True,
+            )
+            while True:
+                line = sys.stdin.readline()
+                if not line:
+                    self.mca_cache.set_cached_partial({"mca": None})
+                    raise RuntimeError("Minecraft: Java Edition profile creation was cancelled.")
+                try:
+                    cmd = json.loads(line.strip())
+                except Exception:
+                    continue
+                if cmd.get("cancel"):
+                    self.mca_cache.set_cached_partial({"mca": None})
+                    raise RuntimeError("Minecraft: Java Edition profile creation was cancelled.")
+                if cmd.get("create_profile"):
+                    chosen = str(cmd.get("profile_name") or "").strip()
+                    try:
+                        return self.create_minecraft_java_profile(mc_token, chosen)
+                    except Exception as exc:
+                        print(
+                            json.dumps({
+                                "status": "mc_profile_create_error",
+                                "details": str(exc),
+                            }),
+                            flush=True,
+                        )
+                        continue
+
+        if sys.stdin.isatty():
+            print("\nThis Microsoft account owns Minecraft: Java Edition, but does not have a Java username/profile yet.")
+            while True:
+                try:
+                    chosen = input("Enter a new Minecraft username (3-16 chars, or blank to cancel): ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    chosen = ""
+                if not chosen:
+                    self.mca_cache.set_cached_partial({"mca": None})
+                    raise RuntimeError("Minecraft: Java Edition profile creation was cancelled.")
+                try:
+                    return self.create_minecraft_java_profile(mc_token, chosen)
+                except Exception as exc:
+                    print(f"Could not create profile: {exc}")
+                    continue
+
+        self.mca_cache.set_cached_partial({"mca": None})
+        raise RuntimeError(
+            "This Microsoft account owns Minecraft: Java Edition, but has not created a Java Edition profile/username yet."
+        )
+
     def get_minecraft_java_token(self) -> tuple[str, dict]:
         cached_mca = self.mca_cache.get_cached().get("mca")
         mc_token = None
@@ -1746,16 +1914,58 @@ class PurePythonAuthFlow:
             timeout=15,
         )
         if prof_resp.status_code == 404:
-            self.mca_cache.set_cached_partial({"mca": None})
-            raise RuntimeError(
-                "This Microsoft account does not have a Minecraft: Java Edition profile (HTTP 404). "
-                "Make sure you signed into the Microsoft account that owns Minecraft: Java Edition, "
-                "or if you play via Xbox Game Pass, open the official Minecraft Launcher once to create your Java Edition username."
-            )
+            created_profile = self._handle_missing_mc_profile(mc_token)
+            if mc_data_pending_save is not None:
+                self.mca_cache.set_cached_partial({"mca": mc_data_pending_save})
+            return mc_token, created_profile
         prof_resp.raise_for_status()
         if mc_data_pending_save is not None:
             self.mca_cache.set_cached_partial({"mca": mc_data_pending_save})
         return mc_token, prof_resp.json()
+
+
+def fetch_xbox_friends(session, xbl_token: str, limit: int = 30) -> list[dict]:
+    """Fetch the user's Xbox Live friends list with online/game presence via PeopleHub API."""
+    if not xbl_token:
+        return []
+    try:
+        resp = session.get(
+            "https://peoplehub.xboxlive.com/users/me/people/social/decoration/presenceDetail,preferredColor",
+            headers={
+                "x-xbl-contract-version": "5",
+                "Authorization": xbl_token,
+                "Accept-Language": "en-US",
+            },
+            timeout=10,
+        )
+        if not resp.ok:
+            return []
+        people = (resp.json() or {}).get("people") or []
+        friends: list[dict] = []
+        rank_map = {"Online": 0, "Away": 1, "Offline": 2}
+        for person in people:
+            if not isinstance(person, dict):
+                continue
+            gt = str(
+                person.get("gamertag")
+                or person.get("modernGamertag")
+                or person.get("displayName")
+                or ""
+            ).strip()
+            if not gt:
+                continue
+            p_state = str(person.get("presenceState") or "Offline").strip()
+            p_text = str(person.get("presenceText") or p_state).strip()
+            friends.append({
+                "gamertag": gt,
+                "presence_state": p_state,
+                "presence_text": p_text,
+                "gamerpic": str(person.get("displayPicRaw") or "").strip(),
+            })
+        friends.sort(key=lambda f: (rank_map.get(f["presence_state"], 3), f["gamertag"].lower()))
+        return friends[:max(1, int(limit))]
+    except Exception:
+        return []
 
 
 def _calculate_locator_bar_color(mc_uuid_hex: str) -> str:
@@ -1987,6 +2197,8 @@ def main():
         except Exception:
             pass
 
+        xbox_presence_state = "Online" if xbl_token else "Offline"
+        xbox_friends = fetch_xbox_friends(authflow.session, xbl_token)
         loc_color = _calculate_locator_bar_color(mc_profile.get("id", ""))
 
         if args.json:
@@ -1997,6 +2209,8 @@ def main():
                 "xbox_gamertag": gamertag,
                 "xbox_gamerpic": gamerpic,
                 "xbox_gamerscore": gamerscore,
+                "xbox_presence_state": xbox_presence_state,
+                "xbox_friends": xbox_friends,
                 "locator_bar_color": loc_color,
             }
             if authflow.obtained_msa_email:

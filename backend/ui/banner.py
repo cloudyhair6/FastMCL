@@ -576,6 +576,7 @@ class PersonalisationDialog(QDialog):
             ("show_change_skin_btn", "Show Change Skin/Cape Button"),
             ("show_java_profile", "Show Java Profile Info"),
             ("show_xbox_profile", "Show Xbox Profile Info"),
+            ("show_xbox_friends", "Show Xbox Friends on Banner"),
             ("show_locator_bar", "Show Locator Bar"),
         ]
 
@@ -610,6 +611,65 @@ class PersonalisationDialog(QDialog):
 
 PlayerDataOptionsDialog = PersonalisationDialog
 
+
+
+class XboxFriendsDialog(QDialog):
+    """Display the signed-in user's Xbox Live friends with online status and current game/activity."""
+
+    def __init__(self, friends: list[dict], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Xbox Friends")
+        self.setMinimumSize(380, 420)
+        self.resize(420, 480)
+        self._friends = list(friends or [])
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(8)
+
+        online_cnt = sum(1 for f in self._friends if str(f.get("presence_state") or "").lower() == "online")
+        hdr = QLabel(f"Xbox Live Friends — {online_cnt} online / {len(self._friends)} total")
+        hdr.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        v.addWidget(hdr)
+
+        search_edit = QtWidgets.QLineEdit()
+        search_edit.setPlaceholderText("Filter friends by gamertag or game...")
+        v.addWidget(search_edit)
+
+        list_w = QtWidgets.QListWidget()
+        v.addWidget(list_w, stretch=1)
+
+        def _populate(q: str = ""):
+            list_w.clear()
+            ql = q.strip().lower()
+            shown = 0
+            for fr in self._friends:
+                gt = str(fr.get("gamertag") or "").strip()
+                pstate = str(fr.get("presence_state") or "Offline").strip()
+                ptext = str(fr.get("presence_text") or pstate).strip()
+                if ql and ql not in gt.lower() and ql not in ptext.lower():
+                    continue
+                dot = "●"
+                item = QtWidgets.QListWidgetItem(f"{dot}  {gt} — {ptext}")
+                if pstate.lower() == "online":
+                    item.setForeground(QtGui.QColor("#32CD32"))
+                elif pstate.lower() == "away":
+                    item.setForeground(QtGui.QColor("#FFB347"))
+                else:
+                    item.setForeground(QtGui.QColor("#999999"))
+                list_w.addItem(item)
+                shown += 1
+            if shown == 0:
+                empty = QtWidgets.QListWidgetItem("No Xbox friends found." if not ql else "No matching friends.")
+                empty.setFlags(Qt.ItemFlag.NoItemFlags)
+                list_w.addItem(empty)
+
+        search_edit.textChanged.connect(_populate)
+        _populate()
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        v.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
 
 
 class ProfileBannerWidget(QWidget):
@@ -782,6 +842,24 @@ class ProfileBannerWidget(QWidget):
         
         xbox_info_layout.addLayout(status_row)
 
+        self._xbox_friends = list(auth_data.get("xbox_friends") or [])
+        online_friends = sum(
+            1 for f in self._xbox_friends if str(f.get("presence_state") or "").lower() == "online"
+        )
+        friends_txt = (
+            f"Friends: {online_friends} online ({len(self._xbox_friends)})"
+            if self._xbox_friends
+            else "Friends: 0"
+        )
+        self.friends_btn = QPushButton(friends_txt)
+        self.friends_btn.setFlat(True)
+        self.friends_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.friends_btn.setToolTip("View Xbox Live friends and what they are playing")
+        self.friends_btn.setStyleSheet("text-align: right; border: none; padding: 0px; font-size: 11px;")
+        self.friends_btn.clicked.connect(self._open_friends_dialog)
+        self.friends_btn.setVisible(bool(self.options.get("show_xbox_friends", True)))
+        xbox_info_layout.addWidget(self.friends_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
         right_layout.addLayout(xbox_info_layout)
 
         if textures.get('gamerpic'):
@@ -814,8 +892,12 @@ class ProfileBannerWidget(QWidget):
         if not show_loc:
             self.locator_bar.pause()
         main_layout.addWidget(self.locator_bar)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.apply_theme(get_effective_is_dark())
+
+    def _open_friends_dialog(self):
+        dlg = XboxFriendsDialog(self._xbox_friends, self)
+        dlg.exec()
 
     def _load_skin_viewer(self):
         if getattr(self, "_game_paused", False) or not self.html_url or not getattr(self, "web_view", None):
@@ -876,6 +958,12 @@ class ProfileBannerWidget(QWidget):
             self.gs_label.setStyleSheet(f"color: {secondary};")
         if getattr(self, "status_label_text", None):
             self.status_label_text.setStyleSheet(f"color: {presence_color};")
+        if getattr(self, "friends_btn", None):
+            link_col = "#68b5ff" if is_dark else "#0066cc"
+            self.friends_btn.setStyleSheet(
+                f"QPushButton {{ text-align: right; border: none; padding: 0px; font-size: 11px; color: {link_col}; background: transparent; }}"
+                "QPushButton:hover { text-decoration: underline; }"
+            )
         self._refresh_theme_icons(is_dark)
 
         bg_hex = get_theme_window_bg_hex(is_dark)
@@ -929,7 +1017,7 @@ class ProfileBannerWidget(QWidget):
             top_h = max(top_h, 35)
 
         if self.options.get("show_xbox_profile", True):
-            top_h = max(top_h, 65)
+            top_h = max(top_h, 82 if self.options.get("show_xbox_friends", True) else 65)
 
         total_h = top_h
         if self.options.get("show_locator_bar", True):
@@ -947,8 +1035,7 @@ class ProfileBannerWidget(QWidget):
             fm = self.waypoint_status_label.fontMetrics()
             tw = fm.horizontalAdvance(txt) if hasattr(fm, 'horizontalAdvance') else fm.width(txt)
             text_w = max(text_w, tw + 16)
-        # Keep inside compact launcher frame while accommodating full waypoint text + Xbox card
-        w = max(610, min(700, left_w + text_w + right_w + 32))
+        w = max(610, left_w + text_w + right_w + 32)
         return QtCore.QSize(w, total_h)
 
     def open_personalisation(self):

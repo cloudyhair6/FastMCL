@@ -1,5 +1,8 @@
 @echo off
 cd /d "%~dp0"
+set "PYTHONPATH="
+set "PYTHONHOME="
+set "_MEIPASS2="
 set "PY_CMD="
 set "IS_LEGACY_WIN=0"
 ver | findstr /r /c:" 6\.[0-3]\." /c:" 5\." >nul 2>&1 && set "IS_LEGACY_WIN=1"

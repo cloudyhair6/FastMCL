@@ -10,6 +10,7 @@
                     "backend/",
                     "images/"
                 ],
+                "Launch": "setup-start.bat",
                 "Update Ignore Files": [
                     ".cache/",
                     "__pycache__/",
@@ -30,6 +31,7 @@
                     "backend/",
                     "images/"
                 ],
+                "Launch": "setup-start.bat",
                 "Update Ignore Files": [
                     ".cache/",
                     "__pycache__/",
@@ -51,6 +53,7 @@
                     "backend/",
                     "images/"
                 ],
+                "Launch": "setup-start.command",
                 "Update Ignore Files": [
                     ".cache/",
                     "__pycache__/",
@@ -73,6 +76,11 @@
                     "backend/",
                     "images/"
                 ],
+                "Launch": [
+                    "setup-start.bat",
+                    "setup-start.command",
+                    "setup-start.sh"
+                ],
                 "Update Ignore Files": [
                     ".cache/",
                     "__pycache__/",
@@ -91,6 +99,7 @@
                 "Files": [
                     "FastMCL.exe"
                 ],
+                "Launch": "FastMCL.exe",
                 "Update Ignore Files": [
                     ".cache/",
                     "__pycache__/",
@@ -107,6 +116,7 @@
                 "Files": [
                     "FastMCL-Win7.exe"
                 ],
+                "Launch": "FastMCL-Win7.exe",
                 "Update Ignore Files": [
                     ".cache/",
                     "__pycache__/",
@@ -123,6 +133,7 @@
                 "Files": [
                     "FastMCL.app"
                 ],
+                "Launch": "FastMCL.app",
                 "Update Ignore Files": [
                     ".cache/",
                     "__pycache__/",
@@ -144,6 +155,11 @@
                     "backend/requirements.txt",
                     "backend/",
                     "images/"
+                ],
+                "Launch": [
+                    "setup-start.bat",
+                    "setup-start.command",
+                    "setup-start.sh"
                 ],
                 "Update Ignore Files": [
                     ".cache/",
