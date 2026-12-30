@@ -2413,6 +2413,7 @@ class LauncherGUI(QMainWindow):
         self.is_authenticating = True
         self._auth_from_launch = bool(from_launch)
         self._login_succeeded = False
+        self._last_auth_error_details = ""
         self._browser_auth_done = False
         self._pending_login_hint = selected_win_acc.get("email") if isinstance(selected_win_acc, dict) else None
         if reset_progress:
@@ -4108,7 +4109,10 @@ class LauncherGUI(QMainWindow):
                 self._update_auth_progress(75.0, "Loading profile and textures...")
                 QApplication.processEvents()
             elif "error" in obj:
-                self.log(f"[Error] {obj.get('error')}: {obj.get('details')}")
+                err_details = str(obj.get("details") or "")
+                if err_details:
+                    self._last_auth_error_details = err_details
+                self.log(f"[Error] {obj.get('error')}: {err_details}")
 
     def _finalize_auth(self, obj):
         target_pid = getattr(self, "_pending_auth_profile", None)
@@ -4171,8 +4175,18 @@ class LauncherGUI(QMainWindow):
             self.is_pipeline_running = False
             self.setWindowTitle("FastMCL")
             self.log("[Error] Authentication failed or cancelled.")
-            self.status_label.setText("Authentication Failed.")
-            self.show_progress_error("Authentication", "Login Failed or Cancelled")
+            last_err = str(getattr(self, "_last_auth_error_details", "") or "")
+            if "does not have a Minecraft: Java Edition profile" in last_err or "minecraft/profile" in last_err:
+                self.status_label.setText("No Minecraft: Java Edition profile found on this Microsoft account.")
+                self.show_progress_error("Authentication", "No Minecraft: Java Edition profile on this account")
+                QMessageBox.warning(
+                    self,
+                    "Minecraft: Java Edition Profile Not Found",
+                    last_err,
+                )
+            else:
+                self.status_label.setText("Authentication Failed.")
+                self.show_progress_error("Authentication", "Login Failed or Cancelled")
 
             self.auth_data = get_auth_cache()  # Reload reverted profile's auth data
             self.update_profile_banner()  # Show previous account's banner

@@ -1699,6 +1699,7 @@ class PurePythonAuthFlow:
             if (obtained_on + expires_in * 1000.0 - time.time() * 1000.0) > 60000:
                 mc_token = cached_mca.get("access_token")
 
+        mc_data_pending_save = None
         if not mc_token:
             for attempt in range(2):
                 try:
@@ -1726,9 +1727,8 @@ class PurePythonAuthFlow:
                             resp = alt_resp
                     resp.raise_for_status()
                     mc_data = resp.json()
-                    mc_data_to_save = dict(mc_data)
-                    mc_data_to_save["obtainedOn"] = int(time.time() * 1000)
-                    self.mca_cache.set_cached_partial({"mca": mc_data_to_save})
+                    mc_data_pending_save = dict(mc_data)
+                    mc_data_pending_save["obtainedOn"] = int(time.time() * 1000)
                     mc_token = mc_data["access_token"]
                     break
                 except Exception:
@@ -1745,7 +1745,16 @@ class PurePythonAuthFlow:
             },
             timeout=15,
         )
+        if prof_resp.status_code == 404:
+            self.mca_cache.set_cached_partial({"mca": None})
+            raise RuntimeError(
+                "This Microsoft account does not have a Minecraft: Java Edition profile (HTTP 404). "
+                "Make sure you signed into the Microsoft account that owns Minecraft: Java Edition, "
+                "or if you play via Xbox Game Pass, open the official Minecraft Launcher once to create your Java Edition username."
+            )
         prof_resp.raise_for_status()
+        if mc_data_pending_save is not None:
+            self.mca_cache.set_cached_partial({"mca": mc_data_pending_save})
         return mc_token, prof_resp.json()
 
 
